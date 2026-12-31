@@ -1,5 +1,6 @@
 # 매달 2일: '빈집 신호를 과거에 써 봤다면' 점검을 최근 자료로 다시 계산해 저장소에 기록한다.
 # 이 커밋 덕분에 저장소가 60일 넘게 조용해져 예약 실행이 꺼지는 일도 막는다.
+# 새 점검 결과는 다음 사이트 갱신 때 화면에 실린다(이 커밋은 배포를 따로 시작하지 않는다).
 name: 빈집 신호 과거 점검
 
 on:
@@ -19,8 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
       - name: 과거 점검
