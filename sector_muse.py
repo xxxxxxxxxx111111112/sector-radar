@@ -777,6 +777,12 @@ def load_universe(ctx, secs, cal, live):
             return naver_bars(ctx, s, cal)
         for s, d in zip(empty, ctx.pmap(one, empty, 10, 1, 13, 19, '전 종목 시세 보완')):
             s['uc'] = [d[x][0] if x in d else None for x in cal] if d else [None] * len(cal)
+    hole = [] if live else [s for s in pool if any(s['uc']) and not s['uc'][-1] and not s['halt']]
+    if hole and len(hole) <= 200:      # 일괄 시세에서 마지막 날이 빠진 종목만 종목별 일봉으로 채운다
+        def fill(s):
+            return parse_yahoo(ctx.fetch_json(yahoo_url(s, cal), label='야후 일봉 ' + s['name']) or {})
+        for s, y in zip(hole, ctx.pmap(fill, hole, 6)):
+            s['uc'] = [c or (y or {}).get(d, (None,))[0] for d, c in zip(cal, s['uc'])]
     if live:
         for s in pool:
             if not s['halt']:
@@ -848,13 +854,16 @@ def load_us(ctx):
     return out
 
 
-def load_bars(ctx, st, cal):
-    """정규장 종가를 거래일 달력에 맞춘다. 야후가 주 소스, 부족할 때만 네이버 일봉으로 보완한다."""
+def yahoo_url(st, cal):
     first = datetime(cal[0] // 10000, cal[0] // 100 % 100, cal[0] % 100)
     p1 = int((first - timedelta(hours=9) - datetime(1970, 1, 1)).total_seconds())
-    u = 'https://query1.finance.yahoo.com/v8/finance/chart/{}{}?period1={}&period2={}&interval=1d'.format(
+    return 'https://query1.finance.yahoo.com/v8/finance/chart/{}{}?period1={}&period2={}&interval=1d'.format(
         st['code'], '.KS' if st['market'] == 'KOSPI' else '.KQ', p1, int(time.time()) + 86400)
-    y = parse_yahoo(ctx.fetch_json(u, label='야후 일봉 ' + st['name']) or {})
+
+
+def load_bars(ctx, st, cal):
+    """정규장 종가를 거래일 달력에 맞춘다. 야후가 주 소스, 부족할 때만 네이버 일봉으로 보완한다."""
+    y = parse_yahoo(ctx.fetch_json(yahoo_url(st, cal), label='야후 일봉 ' + st['name']) or {})
     st['priceSrc'] = 'yahoo'
     recent = cal[-60:]
     if sum(1 for d in recent if d in y) < 50:
@@ -2615,7 +2624,9 @@ def self_test():
 
             class C(Ctx):
                 def fetch_json(self, url, **kw):
-                    return {k: {'timestamp': ts, 'close': [100.0, None, 120.0]} for k in url.split('symbols=')[1].split('&')[0].split(',') if k != '000030.KQ'}
+                    if '/chart/' in url:
+                        return {'chart': {'result': [{'timestamp': ts, 'indicators': {'quote': [{'close': [1.0, 110.0, 121.0], 'volume': [1, 1, 1]}]}}]}}
+                    return {k: {'timestamp': ts, 'close': [100.0, 110.0, None] if k.startswith('00007') else [100.0, None, 120.0]} for k in url.split('symbols=')[1].split('&')[0].split(',') if k != '000030.KQ'}
 
                 def fetch(self, url, **kw):
                     return '["20270104", 1, 1, 1, 50, 10, 1.0],["20270106", 1, 1, 1, 60, 10, 1.0]'
@@ -2631,6 +2642,8 @@ def self_test():
             u = load_universe(x, [{'name': '가', 'stocks': [st('000030', 'KOSDAQ')]}], cal, False)
             self.assertEqual(u[0]['uc'], [50.0, None, 60.0])                # 야후가 막히면 네이버 일봉
             self.assertTrue(x.warnings)
+            u = load_universe(C(), [{'name': '가', 'stocks': [st('000070', 'KOSPI'), st('000071', 'KOSPI', halt=True), st('000010', 'KOSPI')]}], cal, False)
+            self.assertEqual([s['uc'] for s in u], [[100.0, 110.0, 121.0], [100.0, 110.0, None], [100.0, None, 120.0]])    # 마지막 날이 빠지면 종목별 일봉으로, 정지 종목은 그대로
 
         def test_reuse_exports(self):
             c = Ctx()
