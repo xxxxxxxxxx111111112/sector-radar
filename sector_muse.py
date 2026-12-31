@@ -970,9 +970,20 @@ def yahoo_url(st, cal):
         st['code'], '.KS' if st['market'] == 'KOSPI' else '.KQ', p1, int(time.time()) + 86400)
 
 
+def traded(base):
+    """일괄 시세에서 값이 달라진 날만 남긴다. 거래량이 없는 자료라, 직전 값과 같은 날은 거래가 없어 채워 넣은 것인지 가릴 수 없다."""
+    out, p = {}, None
+    for d in sorted(base or {}):
+        if base[d][0] != p:
+            out[d] = base[d]
+        p = base[d][0]
+    return out
+
+
 def load_bars(ctx, st, cal, live=False, base=None):
-    """정규장 종가를 거래일 달력에 맞춘다. 야후가 주 소스이고, 부실할 때만 네이버 일봉과 대조해 바로잡는다. base는 야후 응답이 없을 때 대신 쓸 {날짜: (종가, 거래량)}."""
-    y = parse_yahoo(ctx.fetch_json(yahoo_url(st, cal), label='야후 일봉 ' + st['name']) or {}) or dict(base or {})
+    """정규장 종가를 거래일 달력에 맞춘다. 야후가 주 소스이고, 부실할 때만 네이버 일봉과 대조해 바로잡는다. base는 야후 일괄 시세 {날짜: (종가, 거래량)}로, 종목별 응답에 없는 날에 먼저 쓴다."""
+    y = parse_yahoo(ctx.fetch_json(yahoo_url(st, cal), label='야후 일봉 ' + st['name']) or {})
+    y = {**traded(base), **y} if y else dict(base or {})      # 최근 상장 종목은 응답에 마지막 날만 담겨 올 때가 있다
     last, src, now = cal[-1], 'yahoo', (st['quote'], st['val'] * 1e8 / st['quote'])      # now = 업종 목록에서 받은 현재가와 오늘 거래량
     if live and last not in y:
         y[last] = now
@@ -1497,9 +1508,11 @@ def map_export(st, sector, items):
         keys, basis = STOCK_EXPORT[st['code']][1], '종목 매핑'
     if keys:
         got = [items[k] for k in keys if k in items and items[k]['yoyPct'] is not None]
-        if not got:
-            return {'kind': 'goods', 'basis': basis, 'note': '품목 통계 조회 실패', 'primary': None, 'others': []}
-        return {'kind': 'goods', 'basis': basis, 'note': None, 'primary': got[0], 'others': got[1:]}
+        new = [x for x in got if not x.get('late')]
+        if not new:
+            note = '새 수출 통계를 받지 못함(마지막 {} {})'.format(got[0]['name'], got[0]['period']) if got else '품목 통계 조회 실패'
+            return {'kind': 'goods', 'basis': basis, 'note': note, 'primary': None, 'others': []}
+        return {'kind': 'goods', 'basis': basis, 'note': None, 'primary': new[0], 'others': new[1:]}
     if sector in SECTOR_DOMESTIC:
         return {'kind': 'domestic', 'basis': '업종 매핑', 'note': '내수 중심 업종', 'primary': None, 'others': []}
     if sector in SECTOR_SERVICE:
@@ -2057,11 +2070,23 @@ def summary3(r, L, krx_ok):
     return out
 
 
+def export_due(x):
+    """이 통계의 다음 구간이 이미 나와 있어야 하는 날(YYYYMMDD). 10일 단위는 구간이 끝난 다음 날, 품목별 월간은 다음 달 15일쯤 나온다. 연휴가 낄 수 있어 엿새를 더 둔다."""
+    ym, day = int(x['asOf'][:4] + x['asOf'][5:7]), int(x['asOf'][8:10] or 0)
+    ym, d = (month_add(ym, 2), 15) if not day else (ym, 21) if day <= 10 else (month_add(ym, 1), 1 if day <= 20 else 11)
+    return ymd(datetime(ym // 100, ym % 100, d) + timedelta(days=6))
+
+
 def reuse_exports(ctx, items, old):
-    """관세청이 응답하지 않은 품목만 직전 결과의 공식 통계로 채운다. 기준기간이 함께 표시되므로 새 값으로 오해되지 않는다."""
-    lack = [x for x in (old or {}).get('exports') or [] if x.get('key') and x['key'] not in items]
+    """관세청이 응답하지 않은 품목만 직전 결과의 공식 통계로 채운다. 기준기간이 함께 표시되므로 새 값으로 오해되지 않는다.
+
+    다음 통계가 나와 있어야 할 때가 지났으면 late를 붙인다. 값은 보여 주되 '수출 증가' 판정에는 쓰지 않는다(map_export).
+    """
+    lack = [dict(x, late=ymd(now_kst()) >= export_due(x)) for x in (old or {}).get('exports') or [] if x.get('key') and x['key'] not in items]
     if lack:
-        ctx.warn('관세청 응답이 없어 수출 품목 {}개는 이전에 받은 통계({})를 그대로 썼습니다'.format(len(lack), ', '.join(sorted({x['period'] for x in lack}))))
+        late = sum(x['late'] for x in lack)
+        ctx.warn('관세청 응답이 없어 수출 품목 {}개는 이전에 받은 통계({})를 그대로 썼습니다'.format(len(lack), ', '.join(sorted({x['period'] for x in lack})))
+                 + ('. 그중 {}개는 새 통계가 나왔을 때가 지나 수출 증가 판정에서 뺐습니다'.format(late) if late else ''))
         items.update({x['key']: x for x in lack})
     return items
 
@@ -2915,16 +2940,20 @@ def self_test():
                 def fetch(self, url, **kw):
                     return ','.join('["202701{:02d}", 1, 1, 1, {}, 10, 1.0]'.format(d, v) for d, v in ((4, 101), (5, 104), (6, 107), (7, 111), (8, 113)))
 
-            def bars(c, v, live=False):
+            def bars(c, v, live=False, base=()):
                 x, st = C(), {'code': '000010', 'name': '가', 'market': 'KOSPI', 'quote': 113.0, 'val': 1.0, 'halt': False}
                 x.c, x.v = c, v
-                load_bars(x, st, cal, live)
+                load_bars(x, st, cal, live, {d: (p, 0.0) for d, p in zip(cal, base)})
                 return st['close'], st['priceSrc']
             self.assertEqual(bars([100, 104, 107, 111, 112], [5] * 5), ([100, 104, 107, 111, 112], 'yahoo'))
             self.assertEqual(bars([100, 100, 100, 110, 112], [5, 0, 0, 5, 5]), ([100, 104, 107, 110, 112], 'naver'))     # 거래 없는 날로 채운 값은 버리고 네이버로 메운다
             self.assertEqual(bars([100, 104, 107, 111, 226], [5] * 5), ([101, 104, 107, 111, 113], 'naver'))             # 가격 수준이 틀리면 네이버만 쓴다
             self.assertEqual(bars([100, 104, 107, 111, None], [5, 5, 5, 5, None], True), ([100, 104, 107, 111, 113], 'yahoo'))   # 장중에 오늘 값이 아직 없으면 현재가
             self.assertEqual(mend({1: (100.0, 5.0)}, {}), {1: (100.0, 5.0)})       # 네이버가 막히면 야후 그대로
+            one = ([None] * 4 + [112], [None] * 4 + [5])                           # 종목별 응답에 마지막 날만 담겨 왔다
+            self.assertEqual(bars(*one), ([101, 104, 107, 111, 112], 'naver'))
+            self.assertEqual(bars(*one, base=(100, 100, 100, 110)), ([100, 104, 107, 110, 112], 'naver'))                # 일괄 시세를 먼저 쓰고, 값이 그대로여서 거래가 있었는지 모르는 날만 네이버로 메운다
+            self.assertEqual(bars(*one, base=(100, 103, 106, 110)), ([100, 103, 106, 110, 112], 'yahoo'))
 
         def test_bars_right_after_close(self):
             cal = [20270104, 20270105, 20270106, 20270107, 20270108]
@@ -3073,11 +3102,23 @@ def self_test():
 
         def test_reuse_exports(self):
             c = Ctx()
-            old = {'exports': [{'key': 'semi', 'period': '2026-11', 'yoyPct': 1}, {'key': 'car', 'period': '2026-11', 'yoyPct': 2}]}
+            old = {'exports': [{'key': 'semi', 'name': '반도체', 'period': '2026-12 1~20일', 'asOf': '2026-12-20', 'yoyPct': 1}, {'key': 'car', 'name': '승용차', 'period': '2026-11', 'asOf': '2026-11', 'yoyPct': 2}]}
             self.assertEqual(reuse_exports(c, {'semi': {'key': 'semi', 'yoyPct': 9}}, old)['semi']['yoyPct'], 9)     # 새로 받은 값이 우선
-            self.assertEqual(set(reuse_exports(c, {}, old)), {'semi', 'car'})
-            self.assertEqual(reuse_exports(Ctx(), {}, None), {})
             self.assertIn('2026-11', c.warnings[0])
+            self.assertEqual(reuse_exports(Ctx(), {}, None), {})
+            self.assertEqual([export_due({'asOf': x}) for x in ('2026-12-10', '2026-12-20', '2026-12-31', '2026-11')], [20261227, 20270107, 20270117, 20270121])
+
+            def late(*t):
+                c = Ctx()
+                with At(*t):
+                    it = reuse_exports(c, {}, old)
+                e = map_export({'code': 'x', 'name': 'x'}, '반도체와반도체장비', it)
+                return [k for k in ('semi', 'car') if it[k]['late']], e['primary'] and e['primary']['key'], '판정에서' in c.warnings[0]
+            self.assertEqual(late(2027, 1, 6), ([], 'semi', False))
+            self.assertEqual(late(2027, 1, 7), (['semi'], None, True))                    # 1월 1일쯤 나왔을 통계를 이레째 받지 못했다
+            self.assertEqual(late(2027, 1, 21)[0], ['semi', 'car'])
+            old['exports'][0]['late'] = True
+            self.assertEqual(late(2027, 1, 6)[0], [])                                     # 지난번 표시는 물려받지 않는다
 
         def test_public_copy_hides_third_party_data(self):
             cols = UNI_COLS
