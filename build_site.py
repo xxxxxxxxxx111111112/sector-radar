@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""계산 결과를 GitHub Pages용 정적 사이트로 만든다 (Python 3.8+, 표준 라이브러리만 사용).
+
+  python3 build_site.py --data data/dashboard_data.json --out site     # 사이트 만들기
+  python3 build_site.py --trading-day                                  # 오늘이 거래일인지 출력(예약 실행용)
+  python3 build_site.py --self-test
+
+GitHub Actions 안에서는 GITHUB_REPOSITORY로 사이트 주소와 저장소 링크를 정한다.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import struct
+import sys
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)      # 휴대용(embeddable) 파이썬은 스크립트 폴더를 자동으로 찾지 않는다
+import sector_muse as sm  # noqa: E402
+
+WORKFLOW = 'update.yml'
+NAME = '주도업종 레이더'
+DESC = '코스피·코스닥 주도업종과 소속 기업, 시장 상황별로 오른 업종과 테마, 수급 빈집 종목을 한 화면에서 봅니다.'
+# 공개 파일에 있으면 안 되는 항목: 증권사 추정치·목표주가·리포트, 재무 금액, 테마 전체 구성, 내부 진단값
+BANNED = {'fy', 'target', 'opinion', 'analysts', 'brokers', 'targetUps30d', 'targetDowns30d', 'reports', 'summary', 'op', 'ni', 'debtRatio', 'reserveRatio', 'm', 'byHost', 'failedSamples', 'samples'}
+MAX_FAIL = 0.10            # 조회 실패가 이보다 많으면 올리지 않고 기존 화면을 둔다
+BG, GRAY, RED = (20, 23, 27), (138, 147, 158), (226, 87, 93)
+BARS = [(8, 18, 12, 24, GRAY), (14, 13, 18, 24, GRAY), (20, 8, 24, 24, RED)]   # 32칸 눈금의 (왼쪽, 위, 오른쪽, 아래, 색)
+
+
+def schedule(text):
+    """워크플로의 예약 시각(한국 시각)을 화면에 보여 줄 'HH:MM' 목록으로 바꾼다."""
+    out = {'{:02d}:{:02d}'.format(int(h), int(m)) for m, h in re.findall(r"cron:\s*'(\d+) (\d+) ", text)}
+    return sorted(out)
+
+
+def png(n):
+    """막대 세 개짜리 아이콘. 배경을 끝까지 채워 휴대폰이 어떤 모양으로 잘라도 된다."""
+    rows, kinds = [], {}
+    for y in range(n):
+        v = (y + 0.5) * 32 / n
+        on = tuple(i for i, b in enumerate(BARS) if b[1] <= v < b[3])
+        if on not in kinds:
+            px = [BG] * n
+            for i in on:
+                for x in range(round(BARS[i][0] * n / 32), round(BARS[i][2] * n / 32)):
+                    px[x] = BARS[i][4]
+            kinds[on] = b'\0' + b''.join(bytes(p) for p in px)
+        rows.append(kinds[on])
+
+    def chunk(tag, body):
+        return struct.pack('>I', len(body)) + tag + body + struct.pack('>I', zlib.crc32(tag + body))
+    return b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', n, n, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(b''.join(rows), 9)) + chunk(b'IEND', b'')
+
+
+def svg():
+    c = '#{:02x}{:02x}{:02x}'.format
+    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="6" fill="{}"/>{}</svg>'.format(
+        c(*BG), ''.join('<rect x="{}" y="{}" width="{}" height="{}" fill="{}"/>'.format(a, b, x - a, y - b, c(*k)) for a, b, x, y, k in BARS))
+
+
+def with_csp(page):
+    """페이지 안 스크립트의 지문을 적은 보안 정책을 넣는다. 지문이 다른 스크립트는 브라우저가 실행하지 않는다."""
+    s = ' '.join("'sha256-{}'".format(base64.b64encode(hashlib.sha256(x.encode('utf-8')).digest()).decode()) for x in re.findall(r'<script>(.*?)</script>', page, re.S))
+    policy = "default-src 'none'; script-src {}; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'".format(s or "'none'")
+    return page.replace('<!--CSP-->', '<meta http-equiv="Content-Security-Policy" content="{}">'.format(policy), 1)
+
+
+def index_page(page, cfg, url):
+    page = page.replace('\r\n', '\n')
+    if page.count('<!--HEAD-->') != 1:
+        raise ValueError('dashboard.html에 <!--HEAD--> 자리가 없습니다')
+    e = sm.html.escape
+    head = ['<!--CSP-->', '<link rel="icon" href="icon.svg" type="image/svg+xml">', '<link rel="apple-touch-icon" href="icon-180.png">', '<link rel="manifest" href="manifest.webmanifest">',
+            '<meta name="apple-mobile-web-app-title" content="주도업종">', '<meta property="og:type" content="website">', '<meta property="og:title" content="{}">'.format(e(NAME)), '<meta property="og:description" content="{}">'.format(e(DESC))]
+    if url:
+        head += ['<link rel="canonical" href="{}">'.format(e(url)), '<meta property="og:url" content="{}">'.format(e(url)), '<meta property="og:image" content="{}icon-512.png">'.format(e(url))]
+    head.append('<script>window.SECTOR_MUSE_CONFIG={};</script>'.format(sm.js_embed(cfg)))
+    return with_csp(page.replace('<!--HEAD-->', '\n'.join(head), 1))
+
+
+def not_found(url):
+    return with_csp('<!DOCTYPE html>\n<html lang="ko"><head><meta charset="utf-8"><!--CSP--><meta name="viewport" content="width=device-width,initial-scale=1"><title>페이지를 찾을 수 없습니다 · {}</title>'
+                    '<style>:root{{color-scheme:light dark}}body{{margin:0;padding:18vh 20px;text-align:center;font:16px/1.6 -apple-system,"Segoe UI","Apple SD Gothic Neo","Malgun Gothic",sans-serif}}h1{{font-size:22px}}</style></head>'
+                    '<body><h1>페이지를 찾을 수 없습니다</h1><p><a href="{}">{} 첫 화면으로 가기</a></p></body></html>\n'.format(NAME, sm.html.escape(url or './'), NAME))
+
+
+def banned_keys(o, path=''):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k in BANNED:
+                yield path + '/' + k
+            yield from banned_keys(v, path + '/' + k)
+    elif isinstance(o, list):
+        for x in o:
+            yield from banned_keys(x, path)
+
+
+def problems(d):
+    """올리면 안 될 만큼 비어 있는 결과를 걸러 낸다. 하나라도 있으면 기존 사이트를 그대로 둔다."""
+    c, f = d['counts'], d['fetch']
+    out = []
+    if d.get('schemaVersion') != sm.SCHEMA_VERSION:
+        out.append('데이터 형식 버전이 다릅니다')
+    if not d.get('market'):
+        out.append('시장·테마 자료가 없습니다')
+    if c['sectorsCompared'] < 40 or c['stage2Analyzed'] < 20:
+        out.append('비교한 업종 {}개, 분석한 종목 {}개로 너무 적습니다'.format(c['sectorsCompared'], c['stage2Analyzed']))
+    if f['failures'] > f['requests'] * MAX_FAIL:
+        out.append('조회 {}건 중 {}건 실패'.format(f['requests'], f['failures']))
+    return out
+
+
+def build(data, out, repo='', force=False):
+    bad = problems(data)
+    if bad and not force:
+        raise SystemExit('사이트를 만들지 않았습니다: ' + ' / '.join(bad))
+    pub = sm.public_copy(data)
+    left = sorted(set(banned_keys(pub)))
+    if left:
+        raise SystemExit('공개하면 안 되는 항목이 남아 있습니다: ' + ', '.join(left[:10]))
+    with open(os.path.join(HERE, '.github', 'workflows', WORKFLOW), encoding='utf-8') as f:
+        times = schedule(f.read())
+    with open(os.path.join(HERE, 'dashboard.html'), encoding='utf-8') as f:
+        page = f.read()
+    url, git = '', ''
+    if repo:
+        owner, name = repo.split('/')
+        url, git = 'https://{}.github.io/{}/'.format(owner.lower(), name), 'https://github.com/' + repo
+    stamp = re.sub(r'\D', '', data['generatedAtKst'])
+    today = sm.ymd(sm.now_kst())
+    cfg = {'static': True, 'stamp': stamp, 'schedule': times, 'holidays': sorted(h for h in sm.KRX_HOLIDAYS if h >= today)}
+    if git:
+        cfg.update(repoUrl=git, workflowUrl='{}/actions/workflows/{}'.format(git, WORKFLOW))
+    files = {'index.html': index_page(page, cfg, url), '404.html': not_found(url), 'data.json': sm.dump_json(pub), 'icon.svg': svg(),
+             'version.json': json.dumps({'generatedAtKst': data['generatedAtKst'], 'tradeDay': data['tradeDay'], 'stamp': stamp}),
+             'manifest.webmanifest': json.dumps({'name': NAME, 'short_name': '주도업종', 'description': DESC, 'lang': 'ko', 'start_url': './', 'scope': './', 'display': 'standalone', 'background_color': '#ffffff', 'theme_color': '#ffffff',
+                                                 'icons': [{'src': 'icon-{}.png'.format(n), 'sizes': '{0}x{0}'.format(n), 'type': 'image/png', 'purpose': p} for n in (192, 512) for p in ('any', 'maskable')]}, ensure_ascii=False)}
+    files.update({'icon-{}.png'.format(n): png(n) for n in (180, 192, 512)})
+    os.makedirs(out, exist_ok=True)
+    for k, v in files.items():
+        with open(os.path.join(out, k), 'wb') as f:
+            f.write(v if isinstance(v, bytes) else v.encode('utf-8'))
+    return {k: len(v if isinstance(v, bytes) else v.encode('utf-8')) for k, v in files.items()}
+
+
+def self_test():
+    import unittest
+
+    class T(unittest.TestCase):
+        def test_schedule(self):
+            self.assertEqual(schedule("- cron: '47 14 * * 1-5'\n  timezone: Asia/Seoul\n - cron: '7 9 * * 1-5'"), ['09:07', '14:47'])
+
+        def test_workflow_uses_korean_time(self):
+            with open(os.path.join(HERE, '.github', 'workflows', WORKFLOW), encoding='utf-8') as f:
+                t = f.read()
+            n = len(re.findall(r'^\s*- cron:', t, re.M))
+            self.assertTrue(n and n == len(schedule(t)) == len(re.findall(r"^\s*timezone: '?Asia/Seoul'?", t, re.M)))
+
+        def test_csp_matches_scripts(self):
+            p = index_page('<head><!--HEAD--></head><script>\r\nlet a=1;\r\n</script>', {'x': '</script><b>'}, 'https://a.github.io/b/')
+            s = re.findall(r'<script>(.*?)</script>', p, re.S)
+            self.assertEqual(len(s), 2)
+            for x in s:
+                self.assertIn(base64.b64encode(hashlib.sha256(x.encode()).digest()).decode(), p.split('script-src')[1].split(';')[0])
+            self.assertNotIn('\r', p)
+
+        def test_png(self):
+            b = png(180)
+            self.assertEqual(struct.unpack('>II', b[16:24]), (180, 180))
+            raw = zlib.decompress(b[b.index(b'IDAT') + 4:-16])
+            self.assertEqual(len(raw), 180 * (180 * 3 + 1))
+            self.assertEqual(tuple(raw[100 * 541 + 1 + 22 * 180 // 32 * 3:][:3]), RED)
+
+        def test_banned(self):
+            self.assertEqual(list(banned_keys({'a': [{'target': 1}, {'b': {'fy': []}}]})), ['/a/target', '/a/b/fy'])
+
+        def test_problems(self):
+            d = {'schemaVersion': sm.SCHEMA_VERSION, 'market': {}, 'counts': {'sectorsCompared': 70, 'stage2Analyzed': 120}, 'fetch': {'requests': 100, 'failures': 11}}
+            self.assertEqual(len(problems(d)), 2)
+            d['market'], d['fetch']['failures'] = {'x': 1}, 10
+            self.assertEqual(problems(d), [])
+    r = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(T))
+    return 0 if r.wasSuccessful() else 1
+
+
+def main():
+    for s in (sys.stdout, sys.stderr):
+        if hasattr(s, 'reconfigure'):
+            s.reconfigure(encoding='utf-8', errors='replace')
+    p = argparse.ArgumentParser(description='계산 결과로 공개용 정적 사이트를 만든다')
+    p.add_argument('--data', default=os.path.join(HERE, 'data', 'dashboard_data.json'))
+    p.add_argument('--out', default=os.path.join(HERE, 'site'))
+    p.add_argument('--repo', default=os.environ.get('GITHUB_REPOSITORY', ''), help='소유자/저장소 이름')
+    p.add_argument('--force', action='store_true', help='자료가 부족해도 만든다(시험용)')
+    p.add_argument('--trading-day', action='store_true')
+    p.add_argument('--self-test', action='store_true')
+    a = p.parse_args()
+    if a.self_test:
+        return self_test()
+    if a.trading_day:
+        n = sm.now_kst()
+        print('run=' + ('false' if n.weekday() > 4 or sm.ymd(n) in sm.KRX_HOLIDAYS else 'true'))
+        return 0
+    with open(a.data, encoding='utf-8') as f:
+        data = json.load(f)
+    size = build(data, a.out, a.repo, a.force)
+    print('{} 계산분으로 사이트를 만들었습니다: {}'.format(data['generatedAtKst'], ', '.join('{} {:,}B'.format(k, v) for k, v in size.items())))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

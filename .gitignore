@@ -1,0 +1,10 @@
+# 올릴 파일만 허용한다. 계산 결과, 휴대용 실행 파일, 작업 메모, 키 파일은 올라가지 않는다.
+/*
+!/.github/
+!/.gitattributes
+!/.gitignore
+!/README.md
+!/build_site.py
+!/dashboard.html
+!/osc_check.json
+!/sector_muse.py
