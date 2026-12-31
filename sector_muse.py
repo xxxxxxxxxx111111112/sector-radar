@@ -31,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCHEMA_VERSION = 2
 HERE = os.path.dirname(os.path.abspath(__file__))
+PRICE_GAP = 0.10           # 야후 종가가 네이버 값과 이보다 더 다르면 야후의 분할·권리락 처리가 틀린 것으로 본다(정상 종목의 차이는 5% 안팎이 최대)
 DAILY_LIMIT = 0.305        # 가격제한폭(30%)을 넘는 일간 변화는 권리락·병합 등으로 보고 지수 계산에서 제외
 NXT_START = 20260914       # 이날부터 네이버 일봉 종가에 20시까지의 NXT 가격이 섞인다
 WEIGHT_CAP = 0.30          # 업종지수에서 한 종목의 최대 비중
@@ -469,11 +470,21 @@ def capped_weights(caps, limit):
 
 
 def sector_returns(members, n_days):
-    """전일 시총(전일 종가×상장주식수) 가중 일간수익률. members = [(shares, closes)], closes는 달력에 맞춘 목록."""
+    """전일 시총(전일 종가×상장주식수) 가중 일간수익률. members = [(shares, closes)], closes는 달력에 맞춘 목록.
+
+    거래정지 등으로 빈 날은 직전 종가를 유지한다. 그래야 거래가 재개된 날의 등락이 지수에서 빠지지 않는다.
+    """
+    held = []
+    for sh, c in members:
+        v, last = [], None
+        for x in c:
+            last = x or last
+            v.append(last)
+        held.append((sh, v))
     out = []
     for i in range(1, n_days):
         caps, rets = [], []
-        for sh, c in members:
+        for sh, c in held:
             a, b = c[i - 1], c[i]
             if a and b and abs(b / a - 1) <= DAILY_LIMIT:
                 caps.append(sh * a)
@@ -735,10 +746,11 @@ def parse_yahoo(j):
     out = {}
     try:
         r = j['chart']['result'][0]
-        q = r['indicators']['quote'][0]
+        q, p = r['indicators']['quote'][0], None
         for ts, c, v in zip(r['timestamp'], q['close'], q['volume']):
-            if c and c > 0:
+            if c and c > 0 and (v or c != p):      # 거래가 없던 날은 거래량 0에 직전 값을 채워서 준다. 실제 시세가 아니므로 버린다
                 out[ymd(datetime(1970, 1, 1) + timedelta(seconds=ts, hours=9))] = (float(c), float(v or 0))
+            p = c or p
     except (KeyError, IndexError, TypeError):
         pass
     return out
@@ -753,6 +765,23 @@ def naver_bars(ctx, st, cal):
         if float(g[1]) > 0 and float(g[2]) > 0:
             out[int(g[0])] = (float(g[1]), float(g[2]))
     return out
+
+
+def weak_bars(c, quote):
+    """최근 60일 시세를 그대로 쓰기 어려운가: 마지막 날이 비었거나, 자료가 80%가 안 되거나, 가격제한폭을 넘게 튀거나, 네이버 현재가와 크게 다르다."""
+    w = c[-61:]
+    v = [x for x in w if x]
+    return not w[-1] or abs(w[-1] / quote - 1) > PRICE_GAP or len(v) < len(w) * 0.8 or any(abs(b / a - 1) > DAILY_LIMIT for a, b in zip(v, v[1:]))
+
+
+def mend(y, n):
+    """야후 일봉의 빈 날을 네이버 일봉으로 채운다. 같은 날 값이 하루라도 크게 다르면 야후가 틀린 것으로 보고 네이버만 쓴다."""
+    if any(d in n and abs(y[d][0] / n[d][0] - 1) > PRICE_GAP for d in y):
+        return n
+    return {**n, **y}
+
+
+WEAK_MAX = 250
 
 
 def load_universe(ctx, secs, cal, live):
@@ -781,16 +810,25 @@ def load_universe(ctx, secs, cal, live):
             return naver_bars(ctx, s, cal)
         for s, d in zip(empty, ctx.pmap(one, empty, 10, 1, 13, 19, '전 종목 시세 보완')):
             s['uc'] = [d[x][0] if x in d else None for x in cal] if d else [None] * len(cal)
-    hole = [] if live else [s for s in pool if any(s['uc']) and not s['uc'][-1] and not s['halt']]
-    if hole and len(hole) <= 200:      # 일괄 시세에서 마지막 날이 빠진 종목만 종목별 일봉으로 채운다
-        def fill(s):
-            return parse_yahoo(ctx.fetch_json(yahoo_url(s, cal), label='야후 일봉 ' + s['name']) or {})
-        for s, y in zip(hole, ctx.pmap(fill, hole, 6)):
-            s['uc'] = [c or (y or {}).get(d, (None,))[0] for d, c in zip(cal, s['uc'])]
-    if live:
-        for s in pool:
-            if not s['halt']:
-                s['uc'][-1] = s['quote']
+
+    for s in pool if live else []:
+        if not s['halt'] and not s['uc'][-1]:
+            s['uc'][-1] = s['quote']
+    # 일괄 시세는 가끔 며칠을 빠뜨리거나 가격 수준이 틀리고, 신규 상장주는 서버에 따라 하루치만 준다. 그런 종목만 종목별 일봉으로 바꾼다
+    weak = sorted((s for s in pool if not s['halt'] and weak_bars(s['uc'], s['quote'])), key=lambda s: -s['cap'])
+    if len(weak) > WEAK_MAX:
+        ctx.warn('일괄 시세가 부실한 {}종목 중 시총 상위 {}종목만 다시 받았습니다'.format(len(weak), WEAK_MAX))
+
+    def again(s):
+        t = dict(s)        # 1·2단계가 쓰는 칸은 건드리지 않는다
+        load_bars(ctx, t, cal, live)
+        return t['close']
+    for s, c in zip(weak, ctx.pmap(again, weak[:WEAK_MAX], 8)):
+        if c and any(c):
+            s['uc'] = c
+    for s in pool if live else []:
+        if not s['halt']:
+            s['uc'][-1] = s['quote']
     return [s for s in pool if any(s['uc'])]
 
 
@@ -865,16 +903,16 @@ def yahoo_url(st, cal):
         st['code'], '.KS' if st['market'] == 'KOSPI' else '.KQ', p1, int(time.time()) + 86400)
 
 
-def load_bars(ctx, st, cal):
-    """정규장 종가를 거래일 달력에 맞춘다. 야후가 주 소스, 부족할 때만 네이버 일봉으로 보완한다."""
+def load_bars(ctx, st, cal, live=False):
+    """정규장 종가를 거래일 달력에 맞춘다. 야후가 주 소스이고, 부실할 때만 네이버 일봉과 대조해 바로잡는다."""
     y = parse_yahoo(ctx.fetch_json(yahoo_url(st, cal), label='야후 일봉 ' + st['name']) or {})
+    if live and cal[-1] not in y:
+        y[cal[-1]] = (st['quote'], 0.0)
     st['priceSrc'] = 'yahoo'
-    recent = cal[-60:]
-    if sum(1 for d in recent if d in y) < 50:
-        nv = naver_bars(ctx, st, cal)
-        if sum(1 for d in recent if d in nv) > sum(1 for d in recent if d in y):
-            y = nv
-            st['priceSrc'] = 'naver'
+    if weak_bars([y[d][0] if d in y else None for d in cal], st['quote']):
+        b = mend(y, naver_bars(ctx, st, cal))
+        if any(d in b and b[d] != y.get(d) for d in cal[-60:]):
+            y, st['priceSrc'] = b, 'naver'
     st['close'] = [y[d][0] if d in y else None for d in cal]
     st['vol'] = [y[d][1] if d in y else 0.0 for d in cal]
     return True
@@ -1481,7 +1519,7 @@ def prepare_stocks(ctx, P, stocks, pages, live, stage, lo, hi):
     need = [s for s in stocks if s.get('flowPages', 0) < pages]
 
     def bars(s):
-        return load_bars(ctx, s, cal)
+        return load_bars(ctx, s, cal, live)
 
     def fl(s):
         return load_flows(ctx, s, pages, P['todayFlowOk'])
@@ -2029,9 +2067,10 @@ def run_stages(ctx, P, live, out_dir, early):
     if x['mismatch']:
         ctx.warn('정규장 종가 대조: {}종목 중 {}종목에서 야후와 네이버 전일 기준가가 0.5% 넘게 다릅니다({})'.format(
             x['checked'], len(x['mismatch']), ', '.join(m['name'] for m in x['mismatch'][:5])))
-    nv = sum(1 for s in by.values() for m in s['stocks'] if m.get('priceSrc') == 'naver')
+    used = {m['code'] for r in rows1 for m in r['members']} | {r['code'] for r in rows2}
+    nv = sum(1 for s in by.values() for m in s['stocks'] if m.get('priceSrc') == 'naver' and m['code'] in used)
     if nv:
-        ctx.warn('{}종목은 야후 일봉이 부족해 네이버 일봉을 썼습니다(2026-09-14 이후 종가에 NXT 가격이 섞일 수 있음)'.format(nv))
+        ctx.warn('{}종목은 야후 일봉이 비거나 틀려 네이버 일봉으로 보완했습니다(2026-09-14 이후 종가에 NXT 가격이 섞일 수 있음)'.format(nv))
     req, bad = sum(s['requests'] for s in ctx.stats.values()), sum(s['failures'] for s in ctx.stats.values())
     if bad:
         ctx.warn('조회 {}건 중 {}건 실패. 해당 항목은 "-"로 표시됩니다'.format(req, bad))
@@ -2059,7 +2098,7 @@ def run_stages(ctx, P, live, out_dir, early):
         'sources': [
             {'what': '업종 분류·구성종목·관리종목·재무·공시·리포트', 'name': '네이버 증권', 'url': 'https://finance.naver.com/sise/sise_group.naver?type=upjong'},
             {'what': '기관·외국인 일별 순매수', 'name': '네이버 증권(확정 {})'.format(dash(P['flowDate'])), 'url': 'https://finance.naver.com/item/frgn.naver'},
-            {'what': '정규장 일봉', 'name': 'Yahoo Finance(지수는 네이버)', 'url': 'https://finance.yahoo.com'},
+            {'what': '정규장 일봉', 'name': 'Yahoo Finance(지수와 일부 종목 보완은 네이버)', 'url': 'https://finance.yahoo.com'},
             {'what': '컨센서스·목표주가', 'name': WISE_SRC + ' ' + (P['consensusAsOf'] or ''), 'url': 'https://navercomp.wisereport.co.kr'},
             {'what': '수출', 'name': '관세청 수출입무역통계', 'url': 'https://www.tradedata.go.kr'},
             {'what': '투자주의·경고·위험', 'name': 'KRX KIND', 'url': 'https://kind.krx.co.kr'}],
@@ -2470,6 +2509,11 @@ def self_test():
             self.assertLessEqual(max(w), 0.3 + 1e-9)
             self.assertAlmostEqual(capped_weights([3, 1], 0.3)[0], 0.5)   # 종목이 적으면 1/n까지 허용
 
+        def test_sector_returns_hold_price_while_halted(self):
+            r = sector_returns([(1.0, [100.0, None, None, 110.0]), (1.0, [None, 100.0, 100.0, 100.0])], 4)
+            self.assertEqual([round(x, 6) for x in r[:2]], [0.0, 0.0])       # 정지 중에는 0%, 상장 전 종목은 빠진다
+            self.assertAlmostEqual(r[2], 0.05)                               # 재개일 +10%가 반영된다
+
         def test_sector_returns_skip_corporate_action(self):
             r = sector_returns([(10, [100, 110, 121]), (10, [100, 20, 20])], 3)   # 둘째 종목의 -80%는 제외
             self.assertAlmostEqual(r[0], 0.10)
@@ -2649,32 +2693,72 @@ def self_test():
             self.assertEqual(up_share([a, b, c], 1), 50)
             self.assertEqual(above_ma20([a, b, c], 2), [0.0, 50.0])
 
+        def test_weak_bars(self):
+            ok = [100.0 + i for i in range(61)]
+            self.assertFalse(weak_bars(ok, 155.0))
+            self.assertFalse(weak_bars(ok[:30] + [None] + ok[31:], 160.0))     # 하루쯤 빠진 것은 괜찮다
+            self.assertTrue(weak_bars(ok[:-1] + [None], 160.0))                # 마지막 날이 없다
+            self.assertTrue(weak_bars([None] * 60 + [100.0], 100.0))           # 하루치만 있다
+            self.assertTrue(weak_bars(ok[:40] + [200.0] + ok[41:], 160.0))     # 가격제한폭을 넘게 튄다
+            self.assertTrue(weak_bars(ok, 320.0))                              # 가격 수준이 네이버와 다르다
+
+        def test_bars_checked_against_naver(self):
+            cal = [20270104, 20270105, 20270106, 20270107, 20270108]
+            ts = [int((datetime(2027, 1, d) - datetime(1970, 1, 1)).total_seconds()) for d in (4, 5, 6, 7, 8)]
+
+            class C(Ctx):
+                def fetch_json(self, url, **kw):
+                    return {'chart': {'result': [{'timestamp': ts, 'indicators': {'quote': [{'close': self.c, 'volume': self.v}]}}]}}
+
+                def fetch(self, url, **kw):
+                    return ','.join('["202701{:02d}", 1, 1, 1, {}, 10, 1.0]'.format(d, v) for d, v in ((4, 101), (5, 104), (6, 107), (7, 111), (8, 113)))
+
+            def bars(c, v, live=False):
+                x, st = C(), {'code': '000010', 'name': '가', 'market': 'KOSPI', 'quote': 113.0}
+                x.c, x.v = c, v
+                load_bars(x, st, cal, live)
+                return st['close'], st['priceSrc']
+            self.assertEqual(bars([100, 104, 107, 111, 112], [5] * 5), ([100, 104, 107, 111, 112], 'yahoo'))
+            self.assertEqual(bars([100, 100, 100, 110, 112], [5, 0, 0, 5, 5]), ([100, 104, 107, 110, 112], 'naver'))     # 거래 없는 날로 채운 값은 버리고 네이버로 메운다
+            self.assertEqual(bars([100, 104, 107, 111, 226], [5] * 5), ([101, 104, 107, 111, 113], 'naver'))             # 가격 수준이 틀리면 네이버만 쓴다
+            self.assertEqual(bars([100, 104, 107, 111, None], [5, 5, 5, 5, None], True), ([100, 104, 107, 111, 113], 'yahoo'))   # 장중에 오늘 값이 아직 없으면 현재가
+            self.assertEqual(mend({1: (100.0, 5.0)}, {}), {1: (100.0, 5.0)})       # 네이버가 막히면 야후 그대로
+
         def test_universe_loader(self):
-            cal = [20270104, 20270105, 20270106]
-            ts = [int((datetime(2027, 1, d) - datetime(1970, 1, 1)).total_seconds()) for d in (4, 5, 6)]
+            cal = [20270104, 20270105, 20270106, 20270107, 20270108]
+            ts = [int((datetime(2027, 1, d) - datetime(1970, 1, 1)).total_seconds()) for d in (4, 5, 6, 7, 8)]
+            good, full = [100.0, None, 120.0, 121.0, 122.0], [100.0, 110.0, 120.0, 121.0, 122.0]
+            spark = {'000071': [100.0, 110.0, 120.0, 121.0, None], '000072': [None] * 4 + [122.0], '000073': [80.0, None, 120.0, 121.0, 122.0], '000074': [100.0, 110.0, 120.0, 121.0, 95.0]}
+            asked = []
 
             class C(Ctx):
                 def fetch_json(self, url, **kw):
                     if '/chart/' in url:
-                        return {'chart': {'result': [{'timestamp': ts, 'indicators': {'quote': [{'close': [1.0, 110.0, 121.0], 'volume': [1, 1, 1]}]}}]}}
-                    return {k: {'timestamp': ts, 'close': [100.0, 110.0, None] if k.startswith('00007') else [100.0, None, 120.0]} for k in url.split('symbols=')[1].split('&')[0].split(',') if k != '000030.KQ'}
+                        code = url.split('/chart/')[1][:6]
+                        asked.append(code)
+                        return None if code == '000030' else {'chart': {'result': [{'timestamp': ts, 'indicators': {'quote': [{'close': full, 'volume': [1] * 5}]}}]}}
+                    return {k: {'timestamp': ts, 'close': spark.get(k[:6], good)} for k in url.split('symbols=')[1].split('&')[0].split(',') if k[:6] != '000030'}
 
                 def fetch(self, url, **kw):
-                    return '["20270104", 1, 1, 1, 50, 10, 1.0],["20270106", 1, 1, 1, 60, 10, 1.0]'
+                    return ','.join('["202701{:02d}", 1, 1, 1, {}, 10, 1.0]'.format(d, v) for d, v in ((4, 50), (6, 60), (7, 61), (8, 62)))
 
-            def st(code, mk, **k):
+            def st(code, mk='KOSPI', **k):
                 return dict({'code': code, 'name': code, 'market': mk, 'cap': 1000.0, 'spac': False, 'pref': False, 'halt': False, 'quote': 130.0}, **k)
-            pool = [st('000010', 'KOSPI'), st('000020', 'KOSDAQ', cap=400.0), st('000030', 'KOSDAQ'), st('000040', 'KOSPI', halt=True), st('000050', 'KOSPI')]
-            u = load_universe(C(), [{'name': '가', 'stocks': pool}, {'name': '기타', 'stocks': [st('000060', 'KOSPI')]}], cal, False)
-            self.assertEqual({s['code']: s['uc'] for s in u}, {k: [100.0, None, 120.0] for k in ('000010', '000040', '000050')})    # 시총 미달·기타·시세 없는 종목 제외
-            u = load_universe(C(), [{'name': '가', 'stocks': [st('000010', 'KOSPI'), st('000040', 'KOSPI', halt=True)]}], cal, True)
-            self.assertEqual([s['uc'][-1] for s in u], [130.0, 120.0])      # 장중에는 현재가, 거래정지 종목은 그대로
+            pool = [st('000010'), st('000020', 'KOSDAQ', cap=400.0), st('000030', 'KOSDAQ'), st('000040', halt=True), st('000050'), st('000060', spac=True), st('000065', pref=True)]
+            u = load_universe(C(), [{'name': '가', 'stocks': pool}, {'name': '기타', 'stocks': [st('000090')]}], cal, False)
+            naver = [50.0, None, 60.0, 61.0, 62.0]
+            self.assertEqual({s['code']: s['uc'] for s in u}, dict({k: good for k in ('000010', '000040', '000050')}, **{'000030': naver}))    # 시총 미달·스팩·우선주·기타 제외, 야후에 없는 종목은 네이버
+            self.assertEqual(asked, ['000030'])                             # 멀쩡한 종목은 다시 묻지 않는다
+            self.assertTrue(all('close' not in s for s in u))               # 1·2단계가 쓰는 칸은 그대로 둔다
+            u = load_universe(C(), [{'name': '가', 'stocks': [st('000010'), st('000040', halt=True)]}], cal, True)
+            self.assertEqual([s['uc'][-1] for s in u], [130.0, 122.0])      # 장중에는 현재가, 거래정지 종목은 그대로
             x = C()
             u = load_universe(x, [{'name': '가', 'stocks': [st('000030', 'KOSDAQ')]}], cal, False)
-            self.assertEqual(u[0]['uc'], [50.0, None, 60.0])                # 야후가 막히면 네이버 일봉
+            self.assertEqual(u[0]['uc'], naver)                             # 야후가 막히면 네이버 일봉
             self.assertTrue(x.warnings)
-            u = load_universe(C(), [{'name': '가', 'stocks': [st('000070', 'KOSPI'), st('000071', 'KOSPI', halt=True), st('000010', 'KOSPI')]}], cal, False)
-            self.assertEqual([s['uc'] for s in u], [[100.0, 110.0, 121.0], [100.0, 110.0, None], [100.0, None, 120.0]])    # 마지막 날이 빠지면 종목별 일봉으로, 정지 종목은 그대로
+            weak = [st(c) for c in ('000071', '000072', '000073', '000074')]    # 마지막 날 없음, 하루치뿐, 중간이 비어 튀어 보임, 가격 수준이 다름
+            self.assertEqual([s['uc'] for s in load_universe(C(), [{'name': '가', 'stocks': weak}], cal, False)], [full] * 4)
+            self.assertEqual([s['uc'] for s in load_universe(C(), [{'name': '가', 'stocks': [st('000072')]}], cal, True)], [full[:4] + [130.0]])   # 장중에도 과거는 채우고 마지막은 현재가
 
         def test_reuse_exports(self):
             c = Ctx()
