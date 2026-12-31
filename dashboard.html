@@ -374,30 +374,35 @@ const kRet=p=>{ const b=D().benchmark.KOSPI; return [b.ret1,b.ret5,b.ret20,b.ret
 function val(x){ const k=S.mk,i=k.c?condAt():-1; if(i>=0){ const c=(x.c||[])[i]; return c?c[k.rel?1:0]:null; } const v=x.r[k.p],b=kRet(k.p); return !k.rel?v:isN(v)&&isN(b)?v-b:null; }
 const STEP=[[.5,1.5,3],[1,3,7],[3,8,16],[5,12,25]];
 const heat=v=>{ if(!isN(v)) return 'h0'; const t=S.mk.c?[.2,.6,1.5]:STEP[S.mk.p],n=t.filter(x=>Math.abs(v)>=x).length; return n?(v>0?'h':'l')+n:'h0'; };
-const mainInd=(t,n=2)=>t.ind.slice(0,n).map(x=>esc(nm(D().market.industries[x[0]].name))+' '+x[1]).join(', ');
+/* 테마 안에서 그 기간(p)이나 상황(ci)에 많이 오른 업종 [이름, 등락률]. 한 종목뿐인 업종은 여러 종목인 업종이 있으면 뺀다 */
+function inTheme(t,p,ci,low){
+  const a=(ci>=0?(t.ic||[]).map(x=>[x[0],x[1],x[2+ci]]):t.ind.slice(0,3).map(x=>[x[0],x[1],x[2+p]])).filter(x=>isN(x[2])),b=a.filter(x=>x[1]>1);
+  return (b.length?b:a).sort((x,y)=>low?x[2]-y[2]:y[2]-x[2]).map(x=>[nm(D().market.industries[x[0]].name),x[2]]);
+}
 function rank(kind,arr,all){
   const k=S.mk,ci=k.c?condAt():-1,v=arr.map(x=>[x,val(x)]).filter(x=>isN(x[1])).sort((a,b)=>k.low?a[1]-b[1]:b[1]-a[1]),top=small()?7:12,show=all?v:v.slice(0,top),mx=Math.max(...v.map(x=>Math.abs(x[1])),.01),u=k.rel?'%p':'%',dg=ci>=0?2:1;
-  const ds=x=>{ if(ci>=0) return `코스피 대비 ${sg(x.c[ci][1],2,'%p')}, 코스피를 이긴 날 ${x.c[ci][2]}%`; const up=isN(x.up[k.p])?`오른 종목 ${x.up[k.p]}%`:''; if(kind==='t') return `${mainInd(x)} · ${up}`; const best=x.rows.filter(r=>isN(r.r[k.p])).sort((a,b)=>k.low?a.r[k.p]-b.r[k.p]:b.r[k.p]-a.r[k.p]).slice(0,2); return `${up} · ${best.map(r=>esc(r.name)+' '+sg(r.r[k.p])).join(', ')}`; };
+  const ds=x=>{ if(kind==='t'){ const q=inTheme(x,k.p,ci,k.low).slice(0,2).map(([n,v])=>`${esc(n)} ${sg(v,dg)}`),e=ci>=0?`이긴&nbsp;날&nbsp;${x.c[ci][2]}%`:isN(x.up[k.p])?`오른&nbsp;종목&nbsp;${x.up[k.p]}%`:''; return [q.join(', '),e].filter(Boolean).join(' · '); }
+    if(ci>=0) return `코스피 대비 ${sg(x.c[ci][1],2,'%p')}, 코스피를 이긴 날 ${x.c[ci][2]}%`; const up=isN(x.up[k.p])?`오른 종목 ${x.up[k.p]}%`:''; const best=x.rows.filter(r=>isN(r.r[k.p])).sort((a,b)=>k.low?a.r[k.p]-b.r[k.p]:b.r[k.p]-a.r[k.p]).slice(0,2); return `${up} · ${best.map(r=>esc(r.name)+' '+sg(r.r[k.p])).join(', ')}`; };
   return `<ol class="rk">${show.map(([x,y],i)=>`<li><a href="${lk(kind,x.id)}"><span class="no">${i+1}</span><b>${esc(kind==='i'?nm(x.name):x.name)}${x.leader?' <span class="tag gd">주도</span>':''}</b><span class="vl ${dir(y,dg)}">${sg(y,dg,u)}</span><span class="ds">${ds(x)}</span><i class="${y>0?'ub':'db'}" style="width:${(Math.abs(y)/mx*100).toFixed(1)}%"></i></a></li>`).join('')}</ol>
   ${v.length>top?`<button class="btn more" data-act="all" data-v="${kind}" data-k="all${kind}">${all?top+'개만 보기':`${kind==='i'?'업종':'테마'} ${v.length}개 모두 보기`}</button>`:''}`;
 }
 function explore(){
   const d=D(),m=d.market,k=S.mk,c=m.conditions[condAt()],g=new Map(); m.industries.forEach(x=>g.set(x.group,[...(g.get(x.group)||[]),x]));
   const what=c?`<b>${esc(c.label)}</b>은 ${esc(c.rule)}인 날입니다. 최근 ${m.condDays}거래일 중 ${c.days}일이었고 그날 코스피는 평균 ${sg(c.kospi,2)}였습니다. 아래는 그런 날의 하루 평균 ${k.rel?'초과 등락률(코스피를 뺀 값)':'등락률'}입니다. 지나간 기록이라 앞으로도 같다는 뜻은 아닙니다.`
-    :`최근 ${PER[k.p]} ${k.rel?`등락률에서 코스피(${sg(kRet(k.p))})를 뺀 값입니다.`:`등락률입니다. 같은 기간 코스피는 ${sg(kRet(k.p))}였습니다.`} 업종은 시가총액 가중, 테마는 구성종목 단순 평균입니다.`;
+    :`최근 ${PER[k.p]} ${k.rel?`등락률에서 코스피(${sg(kRet(k.p))})를 뺀 값입니다.`:`등락률입니다. 같은 기간 코스피는 ${sg(kRet(k.p))}였습니다.`} 업종은 시가총액 가중, 테마는 구성종목 단순 평균입니다.`, sub=`테마 이름 아래에는 그 테마에서 ${k.low?'많이 내린':'많이 오른'} 업종을 적었습니다.${c?' 이긴 날은 코스피보다 높았던 날의 비율입니다.':''}`;
   const hot=m.conditions.filter(x=>x.today).length;
   return `<div class="ctl"><div class="seg" role="group" aria-label="기간">${PER.map((t,i)=>`<button data-act="per" data-v="${i}" data-k="per${i}" aria-pressed="${!k.c&&k.p===i}">${t}</button>`).join('')}</div>
   <label class="sw"><input type="checkbox" data-act="rel" data-k="rel"${k.rel?' checked':''}>코스피 대비로 보기</label><label class="sw"><input type="checkbox" data-act="low" data-k="low"${k.low?' checked':''}>약한 순서로 보기</label></div>
   <p class="sm sub" style="margin-top:14px">시장 상황별로 보기${hot?` · <b>${d.live?'지금':md(d.tradeDay)}</b> 표시는 ${d.live?'지금':'이날'} 해당하는 상황`:''}</p>
   <div class="chips scrl" role="group" aria-label="시장 상황" style="margin-top:6px">${m.conditions.map(x=>`<button class="chip" data-act="cond" data-v="${x.key}" data-k="c${x.key}" aria-pressed="${k.c===x.key}"${x.days<5?' disabled':''}>${esc(x.label)}${x.today?`<em>${d.live?'지금':md(d.tradeDay)}</em>`:''}</button>`).join('')}</div>
-  <p class="note">${what}</p>
+  <p class="note">${what} ${sub}</p>
   <div class="two" style="margin-top:22px"><div><h3>${k.low?'약했던':'강했던'} 업종</h3>${rank('i',m.industries,k.ai)}</div><div><h3>${k.low?'약했던':'강했던'} 테마</h3>${rank('t',m.themes,k.at)}</div></div>
   <details class="mp"${k.map==null?small()?'':' open':k.map?' open':''} data-d="map"><summary>업종 지도</summary><div class="hd"><p class="sm sub">단위 %. 왼쪽에 노란 줄이 있는 칸은 주도업종입니다. 칸을 누르면 소속 기업이 나옵니다.</p><div class="key"><span>내림</span>${['l3','l2','l1','h0','h1','h2','h3'].map(x=>`<i class="${x}"></i>`).join('')}<span>오름</span></div></div>
   <div class="map">${[...g].map(([n,v])=>`<section><h4>${esc(n)}</h4><div>${v.map(x=>[x,val(x)]).sort((a,b)=>(b[1]==null?-99:b[1])-(a[1]==null?-99:a[1])).map(([x,y])=>`<a class="tile ${heat(y)}${x.leader?' ld':''}" href="${lk('i',x.id)}"${x.leader?' title="주도업종"':''}>${esc(nm(x.name))}<b>${sg(y,k.c?2:1,'')}</b></a>`).join('')}</div></section>`).join('')}</div></details>`;
 }
 function digest(){
   const m=D().market,top=(a,i)=>a.filter(x=>x.c[i]).sort((p,q)=>q.c[i][0]-p.c[i][0]).slice(0,3);
-  const li=(k,a,i)=>top(a,i).map(x=>`<a href="${lk(k,x.id)}">${esc(k==='i'?nm(x.name):x.name)}</a> ${pc(x.c[i][0],1)}`).join(', ');
+  const li=(k,a,i)=>top(a,i).map(x=>{ const q=k==='t'&&inTheme(x,0,i)[0]; return `<a href="${lk(k,x.id)}">${esc(k==='i'?nm(x.name):x.name)}</a> ${pc(x.c[i][0],1)}${q?` <span class="sm sub">${esc(q[0])}</span>`:''}`; }).join(', ');
   return `<table class="t dg" style="margin-top:12px"><thead><tr><th class="tl">시장 상황</th><th>해당 일수</th><th>코스피 평균</th><th class="tl">강했던 업종</th><th class="tl">강했던 테마</th></tr></thead><tbody>${m.conditions.map((c,i)=>c.days<5?'':`<tr><td class="tl"><button class="chip" data-act="cond" data-v="${c.key}" data-go="1">${esc(c.label)}${c.today?`<em>${D().live?'지금':md(D().tradeDay)}</em>`:''}${c.next?'<em>다음 거래일</em>':''}</button></td><td class="in" data-l="해당">${c.days}일</td><td class="in" data-l="코스피 평균">${pc(c.kospi,2)}</td><td class="tl wr" data-l="업종">${li('i',m.industries,i)}</td><td class="tl wr" data-l="테마">${li('t',m.themes,i)}</td></tr>`).join('')}</tbody></table>`;
 }
 function vMarket(){
@@ -414,7 +419,7 @@ function vMarket(){
   <div class="wd"><h3>순매수 금액(억원)</h3>${flow}</div>
   <div class="wd"><h3>밤사이 변수</h3><table>${ov.map(x=>`<tr><td>${esc(x[0])}</td><td>${x[1]}</td><td>${pc(x[2],2)}</td></tr>`).join('')||'<tr><td>자료 없음</td></tr>'}</table></div></div></section>
   <section class="sec" id="ex"><h2>어떤 업종과 테마가 올랐나</h2><div id="exB">${explore()}</div></section>
-  <section class="sec"><h2>시장 상황별로 강했던 업종과 테마</h2><p class="d">최근 ${m.condDays}거래일을 상황별로 나눠 하루 평균 등락률이 높았던 순서입니다. 상황을 누르면 위에서 전체 순위를 볼 수 있습니다. 한 날이 여러 상황에 함께 들어갈 수 있습니다.</p>${digest()}</section>`;
+  <section class="sec"><h2>시장 상황별로 강했던 업종과 테마</h2><p class="d">최근 ${m.condDays}거래일을 상황별로 나눠 하루 평균 등락률이 높았던 순서입니다. 테마 옆 회색 글씨는 그 테마에서 가장 많이 오른 업종입니다. 상황을 누르면 위에서 전체 순위를 볼 수 있습니다. 한 날이 여러 상황에 함께 들어갈 수 있습니다.</p>${digest()}</section>`;
 }
 
 /* ---------- 주도업종 ---------- */
@@ -522,7 +527,7 @@ function vAbout(){
   <details open><summary>1단계 주도업종</summary><dl class="f"><dt>업종지수</dt><dd>업종별 시가총액 상위 ${p.indexMembers}종목(${nf(p.minCapEok)}억 이상)의 정규장 일간수익률을 전일 시가총액으로 가중합니다. 한 종목 비중은 최대 ${nf(p.weightCapPct)}%이고, 하루 30%를 넘는 변화는 권리락 등으로 보고 뺍니다.</dd><dt>상대강도</dt><dd>((1+업종수익률) ÷ (1+코스피수익률) − 1) × 100을 20일과 60일로 재고, 업종지수÷코스피 비율이 ${p.mansfieldDays}일 평균보다 얼마나 높은지를 더해 평균합니다.</dd><dt>소르티노</dt><dd>최근 ${p.lookback}거래일 (연율화 수익률 − 무위험수익률 ${nf(p.rf,1)}%) ÷ 하방 변동성입니다. 떨어질 때의 흔들림만 위험으로 봅니다.</dd><dt>수급</dt><dd>구성종목의 외국인+기관 순매수 금액을 시가총액으로 나눈 비율, 최근 5거래일과 20거래일입니다.</dd><dt>종합점수</dt><dd>세 지표를 업종끼리 비교한 표준점수로 바꿔 ${nf(p.weights.rs*100)} : ${nf(p.weights.sortino*100)} : ${nf(p.weights.flow*100)}로 합칩니다. 지난 순위는 지금의 구성종목으로 그날까지의 시세와 수급만 써서 다시 계산한 값입니다.</dd></dl></details>
   <details><summary>2단계 수급 빈집</summary><dl class="f"><dt>오실레이터</dt><dd>(외국인+기관 순매수 주식 수 ÷ 상장주식 수)를 쌓은 값에 MACD ${p.oscParams.join('/')}를 적용한 뒤 MACD에서 시그널을 뺍니다.</dd><dt>빈집 변곡</dt><dd>오실레이터가 0 미만, 최근 3일 안에 ${p.oscWindow}일 중 하위 ${nf(p.oscPct)}% 이하였고, 오실레이터가 오르거나 3일 안에 순매수로 바뀐 종목입니다.</dd><dt>깊은 빈집</dt><dd>하위 ${nf(p.deepPct)}% 이하이지만 반전 신호가 없는 종목입니다.</dd></dl></details>
   <details><summary>3단계 수출과 컨센서스</summary><dl class="f"><dt>컨센서스 상향</dt><dd>내년 영업이익 추정치(없으면 올해)가 1개월 전이나 3개월 전보다 1% 넘게 오르고, 다른 쪽이 내려가지 않은 경우입니다.</dd><dt>수출</dt><dd>업종이나 종목에 연결한 품목의 전년 같은 기간 대비 증감률입니다. 산업 전체 수치이며 그 회사의 수출이 아닙니다.</dd><dt>점수</dt><dd>컨센서스 35 + 수출 25 + 빈집 20 + 재무 20점입니다. 자료가 없으면 0점으로 두고 추정해 채우지 않습니다.</dd></dl></details>
-  ${m?`<details><summary>시장 상황별 비교</summary><p class="sm sub">최근 ${m.condDays}거래일마다 아래 조건에 맞는 날을 골라 하루 평균 등락률을 냅니다. 5일이 안 되는 조건은 계산하지 않습니다. 미국 반도체지수는 직전 거래일이 끝난 뒤부터 그날 개장 전까지 열린 미국장만 봅니다.</p><table class="t"><tbody>${m.conditions.map(x=>`<tr><td class="tl">${esc(x.label)}</td><td class="tl wr sub">${esc(x.rule)}</td><td>${x.days}일</td></tr>`).join('')}</tbody></table></details>`:''}
+  ${m?`<details><summary>시장 상황별 비교</summary><p class="sm sub">최근 ${m.condDays}거래일마다 아래 조건에 맞는 날을 골라 하루 평균 등락률을 냅니다. 5일이 안 되는 조건은 계산하지 않고, 해당하는 날의 절반도 시세가 없는 신규 상장 테마는 순위에서 뺍니다. 미국 반도체지수는 직전 거래일이 끝난 뒤부터 그날 개장 전까지 열린 미국장만 봅니다.</p><table class="t"><tbody>${m.conditions.map(x=>`<tr><td class="tl">${esc(x.label)}</td><td class="tl wr sub">${esc(x.rule)}</td><td>${x.days}일</td></tr>`).join('')}</tbody></table></details>`:''}
   <details><summary>한계</summary><ul class="li"><li>업종과 테마 구성은 지금 상장된 종목 기준입니다. 최근 크게 오른 종목이 과거에도 있었던 것처럼 반영됩니다.</li><li>상황별 평균은 최근 ${m?m.condDays:120}거래일 한 구간의 기록입니다. 표본이 적은 상황일수록 우연이 섞이기 쉽습니다.</li><li>추정기관이 한두 곳이면 컨센서스가 한 증권사의 의견일 수 있습니다.</li><li>투자경고·위험은 최근 30일, 투자주의는 최근 7일 안에 지정된 기록이라 이미 풀렸을 수 있습니다.</li></ul></details></section>
   ${c&&c.rows?`<section class="sec" id="check"><h2>빈집 신호를 과거에 써 봤다면</h2><p class="d">${esc(c.from)}부터 ${esc(c.to)}까지 ${c.stocks}종목으로 점검했습니다. 신호 다음 거래일 종가에 샀다고 보고 같은 날 표본 평균과 비교했습니다. t의 절댓값이 2보다 작으면 우연과 구분되지 않습니다.</p><div class="x"><table class="t"><thead><tr><th class="tl">설정</th><th class="tl">신호</th><th>횟수</th><th>5일 초과</th><th>10일 초과</th><th>20일 초과</th><th>10일 이긴 비율</th><th>10일 t</th></tr></thead><tbody>${c.rows.map(x=>[['빈집 변곡',x.turn],['깊은 빈집',x.deep]].map(([t,y])=>`<tr><td class="tl">${esc(x.params)}${x.params===c.used?' (사용)':''}</td><td class="tl">${t}</td><td>${nf(y.signals)}</td><td>${sg(y.h5.excessPct,2)}</td><td>${sg(y.h10.excessPct,2)}</td><td>${sg(y.h20.excessPct,2)}</td><td>${nf(y.h10.hitPct,1)}%</td><td>${nf(y.h10.t,2)}</td></tr>`).join('')).join('')}</tbody></table></div><p class="sm sub">${esc(c.note)}</p></section>`:''}
   <section class="sec"><h2>품목별 수출</h2><div class="x"><table class="t"><thead><tr><th class="tl">품목</th><th>전년 대비</th><th>하루 평균 기준</th><th>최근 3개월</th><th>전월 대비</th><th>금액(백만 달러)</th><th class="tl">기간</th></tr></thead><tbody>${d.exports.map(x=>`<tr><td class="tl"><a href="${safeUrl(x.sourceUrl)}" target="_blank" rel="noopener noreferrer">${esc(x.name)}</a></td><td>${pc(x.yoyPct)}</td><td>${pc(x.yoyDailyPct)}</td><td>${pc(x.yoy3mPct)}</td><td>${pc(x.momPct)}</td><td>${nf(x.valueMusd)}</td><td class="tl">${esc(x.period)} ${esc(x.freq)}</td></tr>`).join('')}</tbody></table></div></section>
@@ -535,6 +540,11 @@ const ext=(u,t)=>`<a class="btn" href="${safeUrl(u)}" target="_blank" rel="noope
 function condBars(x){
   const m=D().market; if(!m||!x.c||!x.c.some(Boolean)) return ''; const mx=Math.max(...x.c.filter(Boolean).map(c=>Math.abs(c[1])),.5);
   return `<section><h3>시장 상황별 성적</h3><p class="sm sub">최근 ${m.condDays}거래일, 하루 평균 등락률에서 코스피를 뺀 값입니다.</p><div class="cb"><span></span><span class="sm sub">약함 | 강함</span><span class="sm sub">초과(%p)</span><span class="sm sub">이긴 날</span>${m.conditions.map((c,i)=>{ const v=x.c[i]; return v?`<span>${esc(c.label)}</span><span class="g"><i class="${v[1]>=0?'ub':'db'}" style="${v[1]>=0?'left':'right'}:50%;width:${(Math.abs(v[1])/mx*48).toFixed(1)}%"></i></span><span class="${dir(v[1],2)}">${sg(v[1],2,'')}</span><span>${v[2]}%</span>`:''; }).join('')}</div></section>`;
+}
+/* 상황(줄)마다 테마 전체와 테마 안 업종(칸)이 얼마나 올랐는지 */
+function condInds(t){
+  const m=D().market,ic=t.ic||[]; if(!ic.length||!t.c.some(Boolean)) return condBars(t);
+  return `<section><h3>시장 상황별로 어떤 업종이 올랐나</h3><p class="sm sub">최근 ${m.condDays}거래일 중 그 상황이었던 날의 하루 평균 등락률입니다. 이긴 날은 테마가 코스피보다 높았던 날의 비율입니다.</p><div class="x"><table class="t"><thead><tr><th class="tl">시장 상황</th><th>테마 전체</th>${ic.map(x=>`<th class="wr">${esc(nm(m.industries[x[0]].name))} ${x[1]}종목</th>`).join('')}<th class="x1">이긴 날</th></tr></thead><tbody>${m.conditions.map((c,i)=>{ const v=t.c[i]; return v?`<tr><td class="tl wr">${S.mk.c===c.key?`<b>${esc(c.label)}</b>`:esc(c.label)}${c.today?` <span class="tag gd">${D().live?'지금':md(D().tradeDay)}</span>`:''}</td><td><b>${pc(v[0],2)}</b></td>${ic.map(x=>`<td>${pc(x[2+i],2)}</td>`).join('')}<td class="x1">${v[2]}%</td></tr>`:''; }).join('')}</tbody></table></div></section>`;
 }
 function shStock(code){
   const r=S.ix.row.get(code); if(!r) return null; const a=r.a,c=a&&a.consensus,th=(S.ix.tof.get(code)||[]).filter(t=>isN(t.r[0])).sort((x,y)=>y.r[0]-x.r[0]).slice(0,10),fd=D().flowDate;
@@ -563,8 +573,9 @@ function shTheme(id){
   const t=S.ix.th.get(id); if(!t) return null; const m=D().market,p=S.mk.c?0:S.mk.p;
   return {t:t.name,id:'t'+id,h:`<p class="sub">네이버 테마 · 시총 500억 이상 ${t.n}종목의 단순 평균</p>${per(t.r,t.up)}
   <section><h3>테마 안에서 어떤 업종이 올랐나</h3><div class="x"><table class="t"><thead><tr><th class="tl">업종</th><th>종목</th>${PER.map(x=>`<th>${x}</th>`).join('')}</tr></thead><tbody>${t.ind.slice(0,8).map(x=>{ const y=m.industries[x[0]]; return `<tr><td class="tl wr"><a href="${lk('i',y.id)}">${esc(nm(y.name))}</a>${y.leader?' <span class="tag gd">주도</span>':''}</td><td>${x[1]}</td>${x.slice(2).map(v=>`<td>${pc(v)}</td>`).join('')}</tr>`; }).join('')}</tbody></table></div></section>
+  ${condInds(t)}
   <section><h3>${t.full?`구성 종목 ${t.rows.length}개`:`${PER[p]} 상승률 상위 종목`}</h3>${tbl('theme',t.full?t.rows:t.top[p].map(i=>S.ix.rows[i]),['price','r0','r2','cap'],{k:'r'+p,n:t.full?12:8,bare:true,sec:true})}${t.full?'':`<p class="sm sub">전체 구성 종목은 네이버 증권에서 볼 수 있습니다.</p>`}</section>
-  ${condBars(t)}<div class="ex">${ext('https://finance.naver.com/sise/sise_group_detail.naver?type=theme&no='+encodeURIComponent(id),'네이버 테마 원문')}</div>`};
+  <div class="ex">${ext('https://finance.naver.com/sise/sise_group_detail.naver?type=theme&no='+encodeURIComponent(id),'네이버 테마 원문')}</div>`};
 }
 function shSet(){
   const p=D()?D().params:{lookback:60,rf:3,topSectors:6,oscPct:25,minCapEok:1000,minValueEok:20},n=(k,t,v,a,b,s)=>`<label>${t}<input class="sel" name="${k}" type="number" min="${a}" max="${b}" step="${s}" value="${v}" required></label>`;

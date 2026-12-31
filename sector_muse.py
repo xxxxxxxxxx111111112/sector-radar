@@ -42,6 +42,7 @@ STAGE2_MAX_PER_SECTOR = 40
 UNI_MIN_CAP = 500.0        # 억원. 업종 지도·테마·종목 목록에 넣는 최소 시총
 GROUP_MIN = 3              # 테마·업종 평균을 낼 때 필요한 최소 종목 수
 COND_DAYS = 120            # '시장 상황별' 성과를 재는 거래일 수
+COND_MIN = 5               # 이보다 적은 날만 해당하는 상황은 평균을 내지 않는다
 HIST_DAYS = 20             # 주도업종 순위를 되짚는 거래일 수
 SERIES_DAYS = 60           # 종목 상세 화면의 주가·오실레이터 그림 길이
 FLOW_FINAL_HM = 1850       # 당일 기관·외국인 확정 수급을 쓰기 시작하는 시각
@@ -572,9 +573,12 @@ def rs_scores(pairs):
 
 
 def cond_stats(rets, bench, days):
-    """조건에 맞는 날들의 [평균 수익률 %, 코스피 대비 초과 %p, 코스피를 이긴 날 비율 %]. 5일 미만이면 None."""
+    """조건에 맞는 날들의 [평균 수익률 %, 코스피 대비 초과 %p, 코스피를 이긴 날 비율 %].
+
+    자료가 COND_MIN일 미만이거나 해당 일수의 절반이 안 되면(신규 상장 테마 등) 다른 묶음과 견줄 수 없어 None.
+    """
     v = [(rets[i], bench[i]) for i in days if rets[i] is not None]
-    if len(v) < 5:
+    if len(v) < max(COND_MIN, len(days) / 2.0):
         return None
     return [rnd(mean([a for a, _ in v]) * 100), rnd(mean([a - b for a, b in v]) * 100), int(round(sum(1 for a, b in v if a > b) / len(v) * 100))]
 
@@ -1680,6 +1684,24 @@ def prepare_universe(uni):
         s['us'] = x
 
 
+def theme_industries(members, hits, pos, top=3):
+    """테마 안에서 종목이 많은 업종 top개의 상황별 하루 평균 등락률(%). [[업종 순번, 종목 수, 상황 1, 상황 2, …], …]"""
+    by, out = {}, []
+    for s in members:
+        by.setdefault(pos[s['indId']], []).append(s)
+    for k, v in sorted(by.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:top]:
+        day = []      # 테마 평균과 같은 방식: 날마다 업종 평균을 낸 뒤 그 상황이었던 날끼리 평균한다
+        for u in zip(*[s['ud'] for s in v]):
+            u = [x for x in u if x is not None]
+            day.append(mean(u) if len(u) >= len(v) / 2.0 else None)
+        row = [k, len(v)]
+        for h in hits:
+            x = [day[i] for i in h if day[i] is not None]
+            row.append(rnd(mean(x) * 100) if len(x) >= max(COND_MIN, len(h) / 2.0) else None)
+        out.append(row)
+    return out
+
+
 def market_view(ctx, P, secs, rows1, uni, themes, warns, live, flows, fx, us):
     cal, bench = P['cal'], P['bench']
     days = cal[-COND_DAYS:]
@@ -1724,7 +1746,7 @@ def market_view(ctx, P, secs, rows1, uni, themes, warns, live, flows, fx, us):
         for n in PERIODS:
             v = [s['ur'][n] for s in m if s['ur'][n] is not None]
             r.append(rnd(mean(v)) if len(v) >= max(GROUP_MIN, len(m) / 2.0) else None)
-        ths.append({'id': t['id'], 'name': t['name'], 'm': [at[s['code']] for s in m], 'r': r, 'up': [up_share(m, n) for n in PERIODS], 'c': stats(daily_mean(m))})
+        ths.append({'id': t['id'], 'name': t['name'], 'm': [at[s['code']] for s in m], 'r': r, 'up': [up_share(m, n) for n in PERIODS], 'c': stats(daily_mean(m)), 'ic': theme_industries(m, hits, pos)})
     ths.sort(key=lambda t: (t['r'][0] is None, -(t['r'][0] or 0)))
     fd = P['flowDays']
 
@@ -2581,6 +2603,15 @@ def self_test():
         def test_cond_stats(self):
             self.assertEqual(cond_stats([0.02, -0.01, 0.03, None, 0.01, 0.0, 0.9], [0.01] * 7, [0, 1, 2, 3, 4, 5]), [1.0, 0.0, 40])
             self.assertIsNone(cond_stats([0.01] * 9, [0.0] * 9, [0, 1, 2, 3]))    # 5일 미만
+            self.assertIsNone(cond_stats([None] * 7 + [0.01] * 6, [0.0] * 13, list(range(13))))     # 해당 일수의 절반 미만
+            self.assertEqual(cond_stats([None] * 6 + [0.01] * 6, [0.0] * 12, list(range(12))), [1.0, 1.0, 100])
+
+        def test_theme_industries(self):
+            def st(ind, *ud):
+                return {'indId': ind, 'ud': list(ud)}
+            m = [st('a', 0.01, 0.02, 0.03, 0.04, 0.05, 0.5), st('b', -0.01, -0.01, -0.01, -0.01, -0.01, 0.5), st('a', 0.03, 0.04, 0.05, 0.06, 0.07, 0.5), st('c', 0.0, None, None, None, None, 0.5), st('d', 0, 0, 0, 0, 0, 0)]
+            self.assertEqual(theme_industries(m, [[0, 1, 2, 3, 4], [0, 1]], {'a': 7, 'b': 2, 'c': 3, 'd': 9}),
+                             [[7, 2, 4.0, None], [2, 1, -1.0, None], [3, 1, None, None]])     # 종목 많은 순 3개, 5일 미만 상황과 시세가 절반도 없는 업종은 비운다
 
         def test_us_moves(self):
             # 월·화 KRX. 금요일 미국장(+10%)은 월요일에, 월요일 미국장(-5%)은 화요일에, 화요일 미국장(+2%)은 다음 거래일에 반영된다
