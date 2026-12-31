@@ -10,12 +10,16 @@
 """
 import argparse
 import csv
+import gzip
 import html
+import http.client
 import io
 import json
 import math
 import os
 import re
+import socket
+import ssl
 import sys
 import threading
 import time
@@ -285,8 +289,13 @@ class Ctx:
         self.warnings = []
         self.stats = {}
         self.failed = []
-        self.krx_ok = True
+        self.row = {}              # 사이트별로 잇달아 실패한 횟수
+        self.krx_ok, self.krx_src = True, 'KRX KIND'
         self.lock = threading.Lock()
+        self.local = threading.local()
+        self.tls = ssl.create_default_context()
+        self.tls.set_alpn_protocols(['http/1.1'])
+        self.proxy = bool(urllib.request.getproxies())
         self.on_progress = on_progress
         self.stage, self.pct, self.msg = 0, 0.0, ''
 
@@ -300,14 +309,66 @@ class Ctx:
         if self.on_progress:
             self.on_progress(stage, pct, msg)
 
-    def count(self, host, ok, label=''):
+    def count(self, host, ok, label='', alive=False):
         with self.lock:
             s = self.stats.setdefault(host, {'requests': 0, 'failures': 0})
             s['requests'] += 1
+            self.row[host] = 0 if ok or alive else self.row.get(host, 0) + 1
             if not ok:
                 s['failures'] += 1
                 if len(self.failed) < 60:
                     self.failed.append(label)
+
+    def reach(self, url):
+        """접속조차 안 되는 사이트인지 짧게 확인한다. 막힌 곳에서 긴 제한 시간을 여러 번 기다리지 않기 위해서다."""
+        p = urllib.parse.urlsplit(url)
+        for _ in range(0 if self.proxy else 2):
+            try:
+                socket.create_connection((p.hostname, p.port or 443), 6).close()
+                return True
+            except OSError:
+                pass
+        if self.proxy:
+            return True
+        self.count(p.netloc, False, p.netloc + ' (접속 안 됨)')
+        return False
+
+    def read(self, url, data, headers, timeout):
+        """응답 본문(bytes). 같은 사이트에 이어서 물을 때는 연결을 다시 쓴다(요청마다 새로 맺으면 몇 배 느리다)."""
+        def plain():
+            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=timeout) as r:
+                return r.read()
+        p = urllib.parse.urlsplit(url)
+        if p.scheme != 'https' or self.proxy:
+            return plain()
+        h = dict(headers, **{'Accept-Encoding': 'gzip'})
+        if data is not None:
+            h.setdefault('Content-Type', 'application/x-www-form-urlencoded')
+        pool = self.local.__dict__.setdefault('pool', {})
+        old = pool.pop(p.netloc, None)
+        while True:
+            c = old or http.client.HTTPSConnection(p.hostname, p.port, timeout=timeout, context=self.tls)
+            try:
+                if old and old.sock:
+                    old.sock.settimeout(timeout)
+                c.request('GET' if data is None else 'POST', (p.path or '/') + ('?' + p.query if p.query else ''), data, h)
+                r = c.getresponse()
+                body = r.read()
+                break
+            except (OSError, http.client.HTTPException) as ex:
+                c.close()
+                if not old or isinstance(ex, (TimeoutError, socket.timeout)):
+                    raise
+                old = None      # 쉬는 동안 서버가 끊은 연결일 수 있으니 새 연결로 한 번 더 묻는다
+        if r.will_close:
+            c.close()
+        else:
+            pool[p.netloc] = c
+        if r.status in (301, 302, 303, 307, 308):
+            return plain()
+        if r.status >= 400:
+            raise urllib.error.HTTPError(url, r.status, r.reason, r.headers, None)
+        return gzip.decompress(body) if r.headers.get('Content-Encoding') == 'gzip' else body
 
     def fetch(self, url, post=None, headers=None, tries=3, timeout=15, label=None, quiet=False):
         """본문 문자열, 실패하면 None. 오류 문구에는 URL의 질의문(인증키 포함 가능)을 남기지 않는다."""
@@ -316,19 +377,16 @@ class Ctx:
         h = {'User-Agent': 'Mozilla/5.0', 'Accept-Language': 'ko-KR,ko;q=0.9'}
         h.update(headers or {})
         why = ''
-        st = self.stats.get(p.netloc)
-        if st and st['failures'] >= 20 and st['failures'] == st['requests']:   # 사이트 전체가 막힌 경우 재시도로 시간을 쓰지 않는다
+        if self.row.get(p.netloc, 0) >= 20:   # 사이트가 막혔거나 조회를 제한하는 경우 재시도로 시간을 쓰지 않는다
             self.count(p.netloc, False, label + ' (사이트 차단으로 건너뜀)')
-            self.warn('{} 전체가 응답하지 않아 나머지 조회를 건너뛰었습니다'.format(p.netloc))
+            self.warn('{}이(가) 응답하지 않아 나머지 조회를 건너뛰었습니다'.format(p.netloc))
             return None
         for a in range(tries):
             if a:
                 time.sleep(pause * a)
             pause = 0.6
             try:
-                req = urllib.request.Request(url, data=post.encode('utf-8') if post is not None else None, headers=h)
-                with urllib.request.urlopen(req, timeout=timeout) as r:
-                    body = r.read().decode('utf-8', 'replace')
+                body = self.read(url, post.encode('utf-8') if post is not None else None, h, timeout).decode('utf-8', 'replace')
                 self.count(p.netloc, True)
                 return body
             except urllib.error.HTTPError as ex:
@@ -338,7 +396,7 @@ class Ctx:
                 pause = 3.0 if ex.code == 429 else 0.6
             except Exception as ex:   # 연결 실패, 시간 초과, 끊긴 응답
                 why = type(ex).__name__
-        self.count(p.netloc, bool(quiet), '{} ({})'.format(label, why))
+        self.count(p.netloc, bool(quiet), '{} ({})'.format(label, why), why in ('HTTP 400', 'HTTP 404'))
         return None
 
     def fetch_json(self, url, **kw):
@@ -645,7 +703,7 @@ def classify_osc(osc, f, osc_pct):
     bottom = t < 0 and p3 <= osc_pct
     reasons, fails = [], []
     if bottom and rising:
-        reasons.append('오실레이터 상승 반전')
+        reasons.append('오실레이터가 전날보다 상승')
     if bottom and flip:
         reasons.append('기관+외국인 순매수 전환({}거래일 전 이내)'.format(flip) if flip > 1 else '기관+외국인 순매수 전환(최근 확정일)')
     if reasons:
@@ -775,13 +833,16 @@ def weak_bars(c, quote):
 
 
 def mend(y, n):
-    """야후 일봉의 빈 날을 네이버 일봉으로 채운다. 같은 날 값이 하루라도 크게 다르면 야후가 틀린 것으로 보고 네이버만 쓴다."""
+    """야후 일봉의 빈 날을 네이버 일봉으로 채운다. 같은 날 값이 하루라도 크게 다르면 야후가 틀린 것으로 보고 네이버만 쓴다.
+
+    그때 네이버 이력이 짧으면 모자란 기간의 수익률은 비게 된다. 어느 쪽이 맞는지 알 수 없는 값을 이어 붙이는 것보다 낫다.
+    """
     if any(d in n and abs(y[d][0] / n[d][0] - 1) > PRICE_GAP for d in y):
         return n
     return {**n, **y}
 
 
-WEAK_MAX = 250
+FILL_MAX = 1500
 
 
 def load_universe(ctx, secs, cal, live):
@@ -811,25 +872,31 @@ def load_universe(ctx, secs, cal, live):
         for s, d in zip(empty, ctx.pmap(one, empty, 10, 1, 13, 19, '전 종목 시세 보완')):
             s['uc'] = [d[x][0] if x in d else None for x in cal] if d else [None] * len(cal)
 
-    for s in pool if live else []:
-        if not s['halt'] and not s['uc'][-1]:
-            s['uc'][-1] = s['quote']
-    # 일괄 시세는 가끔 며칠을 빠뜨리거나 가격 수준이 틀리고, 신규 상장주는 서버에 따라 하루치만 준다. 그런 종목만 종목별 일봉으로 바꾼다
-    weak = sorted((s for s in pool if not s['halt'] and weak_bars(s['uc'], s['quote'])), key=lambda s: -s['cap'])
-    if len(weak) > WEAK_MAX:
-        ctx.warn('일괄 시세가 부실한 {}종목 중 시총 상위 {}종목만 다시 받았습니다'.format(len(weak), WEAK_MAX))
+    return pool
+
+
+def repair_universe(ctx, pool, cal, live):
+    """일괄 시세에서 빠지거나 틀린 값을 종목별 일봉으로 바로잡는다. 1·2단계에서 이미 받은 종목은 그 시세(st['close'])를 쓰므로 건너뛴다.
+
+    야후의 일괄 조회는 종목 셋 중 둘꼴로 며칠씩을 빠뜨린다. 하루가 빠지면 그날과 다음 날의 등락을 모두 알 수 없어 시장 상황별 평균이 달라진다.
+    """
+    rest = [s for s in pool if not s.get('close') and not s['halt']]
+    for s in rest if live else []:
+        s['uc'][-1] = s['uc'][-1] or s['quote']
+    bad = sorted((s for s in rest if weak_bars(s['uc'], s['quote']) or None in s['uc'][-COND_DAYS - 1:]), key=lambda s: -s['cap'])
+    if len(bad) > FILL_MAX:
+        ctx.warn('일괄 시세가 빠진 {}종목 중 시총 상위 {}종목만 다시 받았습니다'.format(len(bad), FILL_MAX))
 
     def again(s):
         t = dict(s)        # 1·2단계가 쓰는 칸은 건드리지 않는다
-        load_bars(ctx, t, cal, live)
+        load_bars(ctx, t, cal, live, {d: (c, 0.0) for d, c in zip(cal, s['uc']) if c})
         return t['close']
-    for s, c in zip(weak, ctx.pmap(again, weak[:WEAK_MAX], 8)):
+    for s, c in zip(bad, ctx.pmap(again, bad[:FILL_MAX], 14)):
         if c and any(c):
             s['uc'] = c
-    for s in pool if live else []:
-        if not s['halt']:
-            s['uc'][-1] = s['quote']
-    return [s for s in pool if any(s['uc'])]
+    for s in rest if live else []:
+        s['uc'][-1] = s['quote']
+    return [s for s in pool if s.get('close') or any(s['uc'])]
 
 
 def load_themes(ctx):
@@ -903,16 +970,20 @@ def yahoo_url(st, cal):
         st['code'], '.KS' if st['market'] == 'KOSPI' else '.KQ', p1, int(time.time()) + 86400)
 
 
-def load_bars(ctx, st, cal, live=False):
-    """정규장 종가를 거래일 달력에 맞춘다. 야후가 주 소스이고, 부실할 때만 네이버 일봉과 대조해 바로잡는다."""
-    y = parse_yahoo(ctx.fetch_json(yahoo_url(st, cal), label='야후 일봉 ' + st['name']) or {})
-    if live and cal[-1] not in y:
-        y[cal[-1]] = (st['quote'], 0.0)
-    st['priceSrc'] = 'yahoo'
+def load_bars(ctx, st, cal, live=False, base=None):
+    """정규장 종가를 거래일 달력에 맞춘다. 야후가 주 소스이고, 부실할 때만 네이버 일봉과 대조해 바로잡는다. base는 야후 응답이 없을 때 대신 쓸 {날짜: (종가, 거래량)}."""
+    y = parse_yahoo(ctx.fetch_json(yahoo_url(st, cal), label='야후 일봉 ' + st['name']) or {}) or dict(base or {})
+    last, src, now = cal[-1], 'yahoo', (st['quote'], st['val'] * 1e8 / st['quote'])      # now = 업종 목록에서 받은 현재가와 오늘 거래량
+    if live and last not in y:
+        y[last] = now
     if weak_bars([y[d][0] if d in y else None for d in cal], st['quote']):
         b = mend(y, naver_bars(ctx, st, cal))
-        if any(d in b and b[d] != y.get(d) for d in cal[-60:]):
-            y, st['priceSrc'] = b, 'naver'
+        if any(b.get(d) != y.get(d) for d in cal[-61:]):
+            src = 'naver'
+        y = b
+    if last not in y and last == ymd(now_kst()) and st['val'] > 0 and not st['halt']:
+        y[last], src = now, 'naver'      # 장 마감 직후라 두 곳 모두 오늘 일봉이 아직 없다
+    st['priceSrc'] = src
     st['close'] = [y[d][0] if d in y else None for d in cal]
     st['vol'] = [y[d][1] if d in y else 0.0 for d in cal]
     return True
@@ -975,28 +1046,68 @@ def load_flows(ctx, st, pages, today_ok):
 # =====================================================================
 # 조회: KRX 경고, 공시, 재무, 컨센서스
 # =====================================================================
-def load_krx_warnings(ctx):
-    """{종목코드: [{level, label, date}]}. 투자경고·위험은 최근 30일, 투자주의는 최근 7일 지정분."""
-    to = now_kst()
-    rx = re.compile(r"companysummary_open\('(\w{5})'\)[\s\S]*?<td class=\"txc\">(\d{4}-\d\d-\d\d)</td>\s*<td class=\"txc\">(\d{4}-\d\d-\d\d)</td>")
-    base = 'https://kind.krx.co.kr/investwarn/investattentwarnrisky.do'
+KIND = 'https://kind.krx.co.kr/investwarn/investattentwarnrisky.do'
+# (KIND 메뉴 번호, 네이버 구분 번호, 이름, 며칠 전 지정분부터 볼지, 등급)
+ALERTS = ((3, '03', '투자위험', 0, 'block'), (2, '02', '투자경고', 0, 'block'), (1, '01', '투자주의', 7, 'info'))
 
-    def designated(mi, name, days, level):
-        f, t, got = (to - timedelta(days=days)).strftime('%Y-%m-%d'), to.strftime('%Y-%m-%d'), []
+
+def parse_kind(page):
+    """KIND 경고 목록 한 쪽 → [(회사 5자리 코드, 종목명, 지정일)]"""
+    out = []
+    for tr in re.findall(r'<tr[\s\S]*?</tr>', page):
+        code = re.search(r"companysummary_open\('(\w{5})'\)", tr)
+        c = [clean(x) for x in re.findall(r'<td[^>]*>([\s\S]*?)</td>', tr)]
+        days = [x for x in c if re.match(r'\d{4}-\d\d-\d\d$', x)]
+        if code and days:
+            out.append((code.group(1), c[1], days[-1]))
+    return out
+
+
+def load_krx_warnings(ctx):
+    """[(종목코드 또는 회사 5자리 코드, 종목명, {level, label, date})]. 지금 지정 중이거나 곧 지정될 투자경고·위험, 최근 7일 투자주의, 관리종목.
+
+    KIND는 조회 기간과 지정 기간이 겹치는 종목을 준다. 오늘부터 열흘 뒤까지로 물으면 오래전에 지정돼 아직 풀리지 않은 종목과 다음 거래일부터 지정될 종목이 함께 나온다.
+    """
+    now = now_kst()
+    today, kind_ok, used = now.strftime('%Y-%m-%d'), ctx.reach(KIND), []
+
+    def kind(mi, name, back):
+        f, t, got = (now - timedelta(days=back)).strftime('%Y-%m-%d'), (now + timedelta(days=10)).strftime('%Y-%m-%d'), []
         for pg in range(1, 6):
-            h = ctx.fetch(base, post=('method=investattentwarnriskySub&currentPageSize=100&pageIndex={}&orderMode=3&orderStat=D&searchCodeType=&searchCorpName='
+            h = ctx.fetch(KIND, post=('method=investattentwarnriskySub&currentPageSize=100&pageIndex={}&orderMode=3&orderStat=D&searchCodeType=&searchCorpName='
                                       '&repIsuSrtCd=&menuIndex={}&forward=invstcautnisu_sub&searchFromDate={}&searchToDate={}&startDate={}&endDate={}&marketType='
                                       ).format(pg, mi, f, t, f, t),
-                          headers={'Content-Type': 'application/x-www-form-urlencoded', 'Referer': base + '?method=investattentwarnriskyMain'}, label='KRX KIND ' + name)
+                          headers={'Content-Type': 'application/x-www-form-urlencoded', 'Referer': KIND + '?method=investattentwarnriskyMain'}, label='KRX KIND ' + name)
             if h is None:
-                ctx.warn('KRX {} 목록 조회 실패: 해당 경고 종목이 걸러지지 않았을 수 있습니다'.format(name))
-                ctx.krx_ok = False
-                break
-            hit = [m for m in (rx.search(tr) for tr in re.findall(r'<tr[\s\S]*?</tr>', h)) if m]
-            got += [(m.group(1) + '0', {'level': level, 'label': name, 'date': m.group(3)}) for m in hit]
-            if len(hit) < 90:
+                return None
+            rows = parse_kind(h)
+            got += rows
+            if len(rows) < 90:
                 break
         return got
+
+    def naver(no, name):
+        got = []
+        for pg in range(5):
+            j = ctx.fetch_json('https://stock.naver.com/api/domestic/market/stock/default?tradeType=KRX&marketType=ALL&orderType=marketAlertType&alertType={}&startIdx={}&pageSize=100'.format(no, pg), label='네이버 ' + name)
+            if not isinstance(j, list):
+                return None
+            got += [(x['itemcode'], x.get('itemname') or '', None) for x in j if x.get('itemcode')]
+            if len(j) < 100:
+                break
+        return got
+
+    def designated(mi, no, name, back, level):
+        got = kind(mi, name, back) if kind_ok else None
+        if not got:       # 막혔거나, 화면 구조가 바뀌어 한 건도 읽지 못했을 수 있다
+            alt = naver(no, name)
+            if alt:
+                used.append(name)
+                got = alt
+        if got is None:
+            ctx.warn('{} 목록을 KRX와 네이버에서 모두 받지 못했습니다: 해당 종목이 걸러지지 않았을 수 있습니다'.format(name))
+            ctx.krx_ok = False
+        return [(c, n, {'level': level, 'label': name + (' 예정' if d and d > today else ''), 'date': d}) for c, n, d in got or []]
 
     def managed(mk):
         got = []
@@ -1004,24 +1115,48 @@ def load_krx_warnings(ctx):
             j = ctx.fetch_json(NAVER + 'stocks/management/{}?page={}&pageSize=100'.format(mk, pg), label='네이버 관리종목')
             if j is None:
                 ctx.warn('관리종목 목록 조회 실패({}): 관리종목이 걸러지지 않았을 수 있습니다'.format(mk))
+                ctx.krx_ok = False
                 break
             ss = j.get('stocks') or []
-            got += [(s['itemCode'], {'level': 'block', 'label': '관리종목', 'date': None}) for s in ss]
+            got += [(s['itemCode'], s.get('stockName') or '', {'level': 'block', 'label': '관리종목', 'date': None}) for s in ss]
             if len(ss) < 100:
                 break
         return got
-    jobs = [(designated, x) for x in ((3, '투자위험', 30, 'block'), (2, '투자경고', 30, 'block'), (1, '투자주의', 7, 'info'))] + [(managed, (m,)) for m in ('KOSPI', 'KOSDAQ')]
 
     def run(x):
         return x[0](*x[1])
-    out = {}
-    for got in ctx.pmap(run, jobs, 5):
+    out = []
+    for got in ctx.pmap(run, [(designated, x) for x in ALERTS] + [(managed, (m,)) for m in ('KOSPI', 'KOSDAQ')], 5):
         if got is None:
             ctx.krx_ok = False
-        for code, w in got or []:
-            lst = out.setdefault(code, [])
-            if not any(x['label'] == w['label'] for x in lst):
-                lst.append(w)
+        out += got or []
+    if used or not kind_ok:
+        ctx.krx_src = 'KRX KIND·네이버 증권' if kind_ok else '네이버 증권(KRX KIND가 응답하지 않음)'
+    if used:
+        ctx.warn('KRX KIND에서 {} 목록을 읽지 못해 네이버 증권의 현재 지정 목록으로 확인했습니다. 다음 거래일부터 새로 지정될 종목은 빠져 있을 수 있습니다'.format('·'.join(n for _, _, n, _, _ in ALERTS if n in used)))
+    return out
+
+
+def match_warnings(rows, secs):
+    """경고 목록을 종목코드에 붙인다 → {종목코드: [{level, label, date}]}.
+
+    KIND는 회사 단위 5자리 코드만 준다. 우선주 지정이 보통주에 붙지 않도록 종목 이름으로 먼저 찾고, 이름이 없을 때만 코드로 찾는다.
+    """
+    def key(n):
+        return re.sub(r'\s', '', n).upper()
+    names = {s['code']: key(s['name']) for x in secs for s in x['stocks']}
+    codes = {n: c for c, n in names.items()}
+    out = {}
+    for c, n, w in rows:
+        n = key(n)
+        if len(c) == 5:
+            common = names.get(c + '0')
+            pref = common and n.startswith(common) and re.match(r'\d?우', n[len(common):])
+            c = codes.get(n) or (None if pref else c + '0')
+        lst = out.setdefault(c, [])
+        if c and not any(x['label'] == w['label'] for x in lst):
+            lst.append(w)
+    out.pop(None, None)
     return out
 
 
@@ -1283,7 +1418,7 @@ def load_ten_day(ctx, key):
         items, latest = ten_day_items(rows, SRC_API, 'https://www.data.go.kr/data/15157908/openapi.do')
         if not items:
             ctx.warn('관세청 공식 OpenAPI 사용 실패({}): 공개 누리집 통계로 대신 조회했습니다'.format(err))
-    if not items:
+    if not items and ctx.reach(TRADE):
         j = ctx.fetch_json(TRADE + 'retrieveTentativeValues.do',
                            post='statsKind=ETS_MNK_1050000A&imexTpcd=E&priodKind=MON&priodFr={}&priodTo={}&priodDate=&selectPaging=1&showPagingLine=200&sortColumn=&sortOrder='.format(fr, to),
                            headers={'Referer': TRADE + 'openETS0100173Q.do', 'X-Requested-With': 'XMLHttpRequest'}, timeout=30, label='관세청 10일 잠정치')
@@ -1315,6 +1450,9 @@ def load_hs(ctx):
                               post=('tradeKind=ETS_MNK_1020000A&priodKind=MON&priodFr={0}&priodTo={1}&statsBase=acptDd&ttwgTpcd=1000&selectPaging=1&showPagingLine=5000'
                                     '&sortColumn=&sortOrder=&hsSgnGrpCol=HS{2}_SGN&hsSgnWhrCol=HS{2}_SGN&hsSgn={3}&subHsSgn=').format(fr, to, lv, ','.join(sorted(codes[lv]))))
     val, names = {}, {}
+    if not ctx.reach(TRADE):
+        ctx.warn('관세청 누리집에 접속하지 못했습니다')
+        return {}
     for lv, j in zip((2, 4, 6), ctx.pmap(one, (2, 4, 6), 3)):
         its = (j or {}).get('items') or []
         if not its:
@@ -1462,7 +1600,7 @@ def stage1(ctx, P, secs, warns, live):
     rows, calc = [], []
     n = len(cal)
     for s in cand:
-        m = [x for x in s['members'] if x['last'] and sum(1 for c in x['close'][-60:] if c) >= 40]
+        m = [x for x in s['members'] if x['last'] and not x['stale'] and sum(1 for c in x['close'][-60:] if c) >= 40]
         value = sum(x['avgValue'] for x in m)
         if len(m) < 3 or value < 100:
             excluded.append({'id': s['id'], 'name': s['name'], 'count': s['count'], 'reason': '시세 확보 종목 {}개, 20일 평균 거래대금 {:,.0f}억(100억 미만이거나 종목 부족)'.format(len(m), value)})
@@ -1512,6 +1650,17 @@ def stage1(ctx, P, secs, warns, live):
     return rows, excluded, by
 
 
+def flow_date(stocks):
+    """기준으로 쓸 수급 확정일: 종목 수와 시가총액 모두 90% 이상이 값을 가진 가장 최근 날. 저녁에 일부 종목만 먼저 갱신된 날짜는 쓰지 않는다."""
+    have = [s for s in stocks if s['flow']]
+    tot = sum(s['cap'] for s in have)
+    for d in sorted({d for s in have for d in s['flow']}, reverse=True):
+        v = [s['cap'] for s in have if d in s['flow']]
+        if len(v) >= len(have) * 0.9 and sum(v) >= tot * 0.9:
+            return d
+    return None
+
+
 def prepare_stocks(ctx, P, stocks, pages, live, stage, lo, hi):
     """시세와 수급을 받아 정리한다. 이미 받은 종목은 부족한 수급 쪽수만 더 받는다."""
     cal = P['cal']
@@ -1542,24 +1691,24 @@ def prepare_stocks(ctx, P, stocks, pages, live, stage, lo, hi):
                 s['close'][-1], s['vol'][-1] = x['px'], x['vol']
             elif x['prev'] and s['priceSrc'] == 'yahoo' and len(cal) > 1:
                 # 네이버가 표시하는 '전일대비'의 기준값 = 직전 거래일 KRX 정규장 종가. 야후 종가와 대조한다.
+                # 다음 거래일 아침에는 종목마다 다른 시각에 기준값이 하루 넘어가므로 마지막 날 종가와 맞아도 된다.
                 P['xchk']['checked'] += 1
-                c = s['close'][-2]
-                if c and abs(c / x['prev'] - 1) > 0.005:
-                    P['xchk']['mismatch'].append({'code': s['code'], 'name': s['name'], 'yahoo': rnd(c, 1), 'naverPrev': rnd(x['prev'], 1)})
+                c = [v for v in (s['close'][-2:] if cal[-1] < ymd(now_kst()) else s['close'][-2:-1]) if v]
+                if c and all(abs(v / x['prev'] - 1) > 0.005 for v in c):
+                    P['xchk']['mismatch'].append({'code': s['code'], 'name': s['name'], 'yahoo': rnd(c[0], 1), 'naverPrev': rnd(x['prev'], 1)})
         for s in new:
             finish_bars(s)
             s['closeBy'] = {d: c for d, c in zip(cal, s['close']) if c}
+            s['stale'] = not s['close'][-1] and not s['halt'] and s['val'] > 0      # 거래가 있었는데 종가를 받지 못했다
     for s in stocks:
         s.setdefault('flow', {})
-    lost = sum(1 for s in new if s['close'][-1] is None and not s['halt'])
-    if new and lost > len(new) * 0.1:
-        ctx.warn('{}종목 중 {}종목에 {} 종가가 아직 없어 직전 거래일 가격을 썼습니다'.format(len(new), lost, dash(cal[-1])))
+    lost = [s['name'] for s in new if s['stale']]
+    if lost:
+        ctx.warn('{}종목은 {} 종가를 받지 못해 계산에서 뺐습니다({})'.format(len(lost), dash(cal[-1]), ', '.join(lost[:5]) + (' 등' if len(lost) > 5 else '')))
     if 'flowDate' not in P:
-        c = Counter(max(s['flow']) for s in stocks if s['flow'])
-        if not c:
+        P['flowDate'] = flow_date(stocks)
+        if not P['flowDate']:
             raise ScanError('기관·외국인 수급을 받지 못했습니다')
-        top = max(c.values())
-        P['flowDate'] = max(d for d, n in c.items() if n >= top * 0.5)   # 일부 종목만 먼저 갱신된 날짜는 쓰지 않는다
         P['flowDays'] = [d for d in cal if d <= P['flowDate']]
 
 
@@ -1594,8 +1743,11 @@ def stage2(ctx, P, leaders, by, warns, live):
             why = '거래정지'
         elif not x['last']:
             why = '시세 조회 실패'
+        elif x['stale']:
+            why = '{} 종가를 받지 못함'.format(dash(P['cal'][-1]))
         elif x['avgValue'] < P['min_value']:
-            why = '20일 평균 거래대금 {:.1f}억(기준 {:g}억 미만)'.format(x['avgValue'], P['min_value'])
+            n = sum(1 for v in x['close'][-20:] if v)
+            why = '20일 평균 거래대금 {:.1f}억(기준 {:g}억 미만{})'.format(x['avgValue'], P['min_value'], '' if n >= 15 else ', 시세가 있는 날 {}일'.format(n))
         elif not x['flow']:
             why = '수급 조회 실패'
         elif P['flowDate'] not in x['flow']:
@@ -1722,8 +1874,8 @@ def prepare_universe(uni):
         s['us'] = x
 
 
-def theme_industries(members, hits, pos, top=3):
-    """테마 안에서 종목이 많은 업종 top개의 상황별 하루 평균 등락률(%). [[업종 순번, 종목 수, 상황 1, 상황 2, …], …]"""
+def theme_industries(members, hits, pos, bench, top=3):
+    """테마 안에서 종목이 많은 업종 top개의 상황별 하루 평균. [[업종 순번, 종목 수, [상황별 등락률 %], [상황별 코스피 대비 %p]], …]"""
     by, out = {}, []
     for s in members:
         by.setdefault(pos[s['indId']], []).append(s)
@@ -1732,11 +1884,8 @@ def theme_industries(members, hits, pos, top=3):
         for u in zip(*[s['ud'] for s in v]):
             u = [x for x in u if x is not None]
             day.append(mean(u) if len(u) >= len(v) / 2.0 else None)
-        row = [k, len(v)]
-        for h in hits:
-            x = [day[i] for i in h if day[i] is not None]
-            row.append(rnd(mean(x) * 100) if len(x) >= max(COND_MIN, len(h) / 2.0) else None)
-        out.append(row)
+        c = [cond_stats(day, bench, h) for h in hits]
+        out.append([k, len(v), [x and x[0] for x in c], [x and x[1] for x in c]])
     return out
 
 
@@ -1784,7 +1933,7 @@ def market_view(ctx, P, secs, rows1, uni, themes, warns, live, flows, fx, us):
         for n in PERIODS:
             v = [s['ur'][n] for s in m if s['ur'][n] is not None]
             r.append(rnd(mean(v)) if len(v) >= max(GROUP_MIN, len(m) / 2.0) else None)
-        ths.append({'id': t['id'], 'name': t['name'], 'm': [at[s['code']] for s in m], 'r': r, 'up': [up_share(m, n) for n in PERIODS], 'c': stats(daily_mean(m)), 'ic': theme_industries(m, hits, pos)})
+        ths.append({'id': t['id'], 'name': t['name'], 'm': [at[s['code']] for s in m], 'r': r, 'up': [up_share(m, n) for n in PERIODS], 'c': stats(daily_mean(m)), 'ic': theme_industries(m, hits, pos, kret)})
     ths.sort(key=lambda t: (t['r'][0] is None, -(t['r'][0] or 0)))
     fd = P['flowDays']
 
@@ -1829,7 +1978,7 @@ def market_view(ctx, P, secs, rows1, uni, themes, warns, live, flows, fx, us):
 # =====================================================================
 # 3단계
 # =====================================================================
-def score_stage3(r, vacancy):
+def score_stage3(r, vacancy, krx_ok=True):
     """점수(100점)와 통과 여부. 없는 데이터는 0점이며 추정하지 않는다."""
     c, e, fi = r['consensus'], r['export'], r['financials']
     pts = {'consensus': 0.0, 'export': 0.0, 'turn': 0.0, 'fin': 0.0}
@@ -1852,7 +2001,7 @@ def score_stage3(r, vacancy):
     block = [f for f in r['flags'] if f['level'] == 'block']
     ck = {'consensus': c.get('status') == 'up' if c.get('covered') else None,
           'export': e['primary']['yoyPct'] > 0 if e['primary'] else None,
-          'turn': r['status'] == 'turn', 'fin': fi['ok'], 'noWarning': not block}
+          'turn': r['status'] == 'turn', 'fin': fi['ok'], 'noWarning': False if block else True if krx_ok else None}
     r['points'] = {k: rnd(v, 1) for k, v in pts.items()}
     r['checks3'] = ck
     if not vacancy:
@@ -1870,7 +2019,7 @@ def score_stage3(r, vacancy):
     else:
         g = 'C'
     r['grade'] = g
-    r['gradeText'] = {'A': '세 조건 모두 충족', 'B': '세 조건 중 2개 충족', 'C': '1개 이하 충족 또는 재무 미달', 'X': '제외: KRX 경고·관리종목'}[g]
+    r['gradeText'] = {'A': '세 조건 모두 충족', 'B': '세 조건 중 2개 충족', 'C': '1개 이하 충족 또는 재무 미달', 'X': '제외: KRX 경고·관리종목'}[g] + ('' if krx_ok or block else ' (KRX 경고 미확인)')
 
 
 def signed(x, d=1, unit='%'):
@@ -1904,7 +2053,7 @@ def summary3(r, L, krx_ok):
         s = e['note']
     out.append({'step': '3단계 수출', 'ok': r['checks3']['export'], 'text': s})
     warn = [f['label'] for f in r['flags']]
-    out.append({'step': '재무·경고', 'ok': r['checks3']['fin'] if r['checks3']['noWarning'] else False, 'text': r['financials']['text'] + (' · ' + ', '.join(warn) if warn else ' · KRX 경고 없음' if krx_ok else ' · KRX 경고 확인 실패')})
+    out.append({'step': '재무·경고', 'ok': r['checks3']['fin'] if r['checks3']['noWarning'] else r['checks3']['noWarning'], 'text': r['financials']['text'] + (' · ' + ', '.join(warn) if warn else ' · KRX 경고 없음' if krx_ok else ' · KRX 경고 확인 실패')})
     return out
 
 
@@ -1935,9 +2084,9 @@ def stage3(ctx, P, rows, leaders, items, sdt):
     for r, f in zip(rows, ctx.pmap(fin, rows, 8, 3, 90, 93, '재무 조회')):
         r['financials'] = f or {'year': None, 'op': None, 'ni': None, 'debtRatio': None, 'reserveRatio': None, 'ok': None, 'text': '재무 미확인', 'source': '네이버 증권 연간 재무'}
         r['export'] = map_export(r['_st'], r['sector'], items)
-        score_stage3(r, r['status'] in ('turn', 'deep'))
+        score_stage3(r, r['status'] in ('turn', 'deep'), ctx.krx_ok)
     picks = sorted((r for r in rows if r['status'] in ('turn', 'deep')), key=lambda r: ('ABCX'.index(r['grade']), -r['score3'], r['code']))
-    alt = [r for r in rows if r['status'] not in ('turn', 'deep') and r['checks3']['consensus'] and r['checks3']['fin'] and r['checks3']['noWarning']
+    alt = [r for r in rows if r['status'] not in ('turn', 'deep') and r['checks3']['consensus'] and r['checks3']['fin'] and r['checks3']['noWarning'] is not False
            and (r['checks3']['export'] or r['export']['kind'] in ('domestic', 'service'))]
     alt = sorted(alt, key=lambda r: (-r['score3'], r['code']))[:15]
     show = picks + alt
@@ -1981,14 +2130,24 @@ def params(over):
     return p
 
 
+def opened_today(ctx):
+    """오늘 정규장이 이미 열렸는가. 새해 첫 거래일처럼 10시에 여는 날, 개장 전 값을 장중 시세로 읽지 않으려는 확인이다. 알 수 없으면 열린 것으로 본다."""
+    j = ctx.fetch_json('https://polling.finance.naver.com/api/realtime/domestic/index/KOSPI', label='장 상태')
+    d = ((j if isinstance(j, dict) else {}).get('datas') or [{}])[0]
+    at = str(d.get('localTradedAt') or '')[:10]
+    return d.get('marketStatus') == 'OPEN' or not at or at >= now_kst().strftime('%Y-%m-%d')
+
+
 def setup_market(ctx, P):
     k, q = load_index(ctx, 'KOSPI'), load_index(ctx, 'KOSDAQ')
+    n = now_kst()
+    hm = n.hour * 100 + n.minute
+    if ymd(n) in k and (hm < 900 or hm < 1540 and not opened_today(ctx)):      # 아직 열리지 않은 오늘 칸은 버린다
+        k.pop(ymd(n)), q.pop(ymd(n), None)
     if len(k) < 130:
         raise ScanError('KOSPI 지수 이력을 받지 못했습니다(받은 일수 {})'.format(len(k)))
-    n = now_kst()
     cal = sorted(k)
     P['cal'] = cal
-    hm = n.hour * 100 + n.minute
     live = cal[-1] == ymd(n) and 900 <= hm < 1540   # 15:40부터 네이버 실시간 값이 NXT 가격으로 바뀐다
     P['live'] = live
     P['todayFlowOk'] = hm >= FLOW_FINAL_HM      # 당일 수급은 저녁에 확정된 뒤에만 쓴다
@@ -2020,30 +2179,7 @@ def scan(over, out_dir, on_progress=None):
         return run_stages(ctx, P, live, out_dir, early)
 
 
-def run_stages(ctx, P, live, out_dir, early):
-    secs = load_industries(ctx)
-
-    def extra(name, fn, *a):      # 시장·테마 화면용 부가 계산. 실패해도 3단계 선별은 끝까지 간다
-        try:
-            return fn(*a)
-        except Exception as ex:
-            traceback.print_exc()
-            ctx.warn('{} 실패({}): 시장·테마 화면을 표시하지 못합니다'.format(name, type(ex).__name__))
-            return None
-    uni = extra('전 종목 시세 조회', load_universe, ctx, secs, P['cal'], live)
-    ctx.progress(1, 19, 'KRX 경고·관리종목 확인')
-    warns = early['warns'].result()
-    rows1, exc1, by = stage1(ctx, P, secs, warns, live)
-    leaders = [r for r in rows1 if r['leader']]
-    if not leaders:
-        raise ScanError('주도업종을 정하지 못했습니다')
-    ctx.progress(2, 47, '주도업종 {}개 확정, 구성종목 수급 분석'.format(len(leaders)))
-    rows2, exc2 = stage2(ctx, P, leaders, by, warns, live)
-    ctx.progress(2, 62, '시장 상황·테마 집계')
-
-    def market_part():
-        return market_view(ctx, P, secs, rows1, uni, early['themes'].result(), warns, live, early['flows'].result(), early['fx'].result(), early['us'].result())
-    market = extra('시장 상황 계산', market_part) if uni else None
+def export_and_pick(ctx, P, secs, rows1, rows2, leaders, out_dir, early):
     ctx.progress(3, 64, '수출 통계 정리')
     items = {}
     for k, name in (('hs', '월간'), ('ten', '10일 단위')):
@@ -2063,6 +2199,38 @@ def run_stages(ctx, P, live, out_dir, early):
         L['export'] = {'kind': e['kind'], 'note': e['note'], 'items': [{k: x[k] for k in ('name', 'yoyPct', 'period', 'freq')} for x in ([e['primary']] if e['primary'] else []) + e['others']]}
     for r in rows2:
         r.pop('_st', None)
+    return items, picks, alts
+
+
+def run_stages(ctx, P, live, out_dir, early):
+    secs = load_industries(ctx)
+
+    def extra(name, fn, *a):      # 시장·테마 화면용 부가 계산. 실패해도 3단계 선별은 끝까지 간다
+        try:
+            return fn(*a)
+        except Exception as ex:
+            traceback.print_exc()
+            ctx.warn('{} 실패({}): 시장·테마 화면을 표시하지 못합니다'.format(name, type(ex).__name__))
+            return None
+    uni = extra('전 종목 시세 조회', load_universe, ctx, secs, P['cal'], live)
+    ctx.progress(1, 19, 'KRX 경고·관리종목 확인')
+    warns = match_warnings(early['warns'].result(), secs)
+    rows1, exc1, by = stage1(ctx, P, secs, warns, live)
+    leaders = [r for r in rows1 if r['leader']]
+    if not leaders:
+        raise ScanError('주도업종을 정하지 못했습니다')
+    ctx.progress(2, 47, '주도업종 {}개 확정, 구성종목 수급 분석'.format(len(leaders)))
+    rows2, exc2 = stage2(ctx, P, leaders, by, warns, live)
+
+    def market_part():
+        full = repair_universe(ctx, uni, P['cal'], live)
+        return market_view(ctx, P, secs, rows1, full, early['themes'].result(), warns, live, early['flows'].result(), early['fx'].result(), early['us'].result())
+    with ThreadPoolExecutor(max_workers=1) as side:      # 시장·테마 계산은 3단계 조회와 서로 기다릴 일이 없다
+        job = side.submit(extra, '시장 상황 계산', market_part) if uni else None
+        items, picks, alts = export_and_pick(ctx, P, secs, rows1, rows2, leaders, out_dir, early)
+        if job and not job.done():
+            ctx.progress(3, 98, '시장 상황·테마 집계')
+        market = job.result() if job else None
     x = P['xchk']
     if x['mismatch']:
         ctx.warn('정규장 종가 대조: {}종목 중 {}종목에서 야후와 네이버 전일 기준가가 0.5% 넘게 다릅니다({})'.format(
@@ -2078,7 +2246,7 @@ def run_stages(ctx, P, live, out_dir, early):
     n = now_kst()
     cal = P['cal']
     data = {
-        'schemaVersion': SCHEMA_VERSION, 'generatedAtKst': n.strftime('%Y-%m-%d %H:%M:%S'), 'elapsedSec': rnd(time.time() - ctx.t0, 1),
+        'schemaVersion': SCHEMA_VERSION, 'krxOk': ctx.krx_ok, 'generatedAtKst': n.strftime('%Y-%m-%d %H:%M:%S'), 'elapsedSec': rnd(time.time() - ctx.t0, 1),
         'tradeDay': dash(cal[-1]), 'nextTradeDay': dash(next_trade_day(cal[-1])), 'live': live, 'session': '장중(현재가 기준)' if live else '정규장 종가 기준', 'flowDate': dash(P['flowDate']), 'consensusAsOf': P['consensusAsOf'],
         'exportAsOf': {'tenDay': (items.get('total') or {}).get('period'), 'monthly': next((v['period'] for v in items.values() if v['freq'] == '월간 통계'), None),
                        'officialApi': (items.get('total') or {}).get('source') == SRC_API},
@@ -2101,7 +2269,7 @@ def run_stages(ctx, P, live, out_dir, early):
             {'what': '정규장 일봉', 'name': 'Yahoo Finance(지수와 일부 종목 보완은 네이버)', 'url': 'https://finance.yahoo.com'},
             {'what': '컨센서스·목표주가', 'name': WISE_SRC + ' ' + (P['consensusAsOf'] or ''), 'url': 'https://navercomp.wisereport.co.kr'},
             {'what': '수출', 'name': '관세청 수출입무역통계', 'url': 'https://www.tradedata.go.kr'},
-            {'what': '투자주의·경고·위험', 'name': 'KRX KIND', 'url': 'https://kind.krx.co.kr'}],
+            {'what': '투자주의·경고·위험', 'name': ctx.krx_src, 'url': 'https://kind.krx.co.kr' if ctx.krx_src.startswith('KRX') else 'https://stock.naver.com/market/stock/kr/management/investmentAlert'}],
         'disclaimer': '공개 데이터 기반 정량 스크리닝 도구이며 매수 추천이 아닙니다.'}
     return data
 
@@ -2146,7 +2314,6 @@ def public_copy(data):
             t['top'] = [sorted((i for i in mem if rows[i][c] is not None), key=lambda i: -rows[i][c])[:THEME_TOP] for c in rk]
     d['fetch'] = {k: d['fetch'][k] for k in ('requests', 'failures')}
     d['priceCheck'].pop('samples', None)
-    d['sources'] = [x for x in d['sources']]
     return d
 
 
@@ -2400,13 +2567,26 @@ def serve(a):
 # =====================================================================
 # 오실레이터 파라미터 점검
 # =====================================================================
+def check_problems(out, lag):
+    """과거 점검 결과를 그대로 실어도 되는지. 문제가 있으면 이전 결과를 남긴다."""
+    h = next(r for r in out['rows'] if r['params'] == out['used'])['turn']['h10']
+    bad = []
+    if out['stocks'] < 100:
+        bad.append('수급 이력이 충분한 종목이 {}개뿐입니다(최소 100개)'.format(out['stocks']))
+    if h['n'] < 300 or h['t'] is None or h['excessPct'] is None:
+        bad.append('빈집 변곡 신호가 {}건뿐입니다(최소 300건)'.format(h['n']))
+    if lag > 5:
+        bad.append('수급 확정일이 {}거래일 전입니다'.format(lag))
+    return bad
+
+
 def osc_check(a):
     """시총 상위 종목의 약 300거래일 수급으로 파라미터별 '빈집 변곡' 신호 뒤의 초과수익을 잰다."""
     ctx = Ctx(lambda s, p, m: print('\r{:<60}'.format(m), end='', file=sys.stderr))
     P = params({})
     live = setup_market(ctx, P)
     secs = load_industries(ctx)
-    warns = load_krx_warnings(ctx)
+    warns = match_warnings(load_krx_warnings(ctx), secs)
     pool = sorted((x for s in secs for x in s['stocks'] if usable(x, warns)), key=lambda x: -x['cap'])[:200]
     prepare_stocks(ctx, P, pool, 5, live, 1, 0, 100)
     cal = P['cal']
@@ -2460,8 +2640,12 @@ def osc_check(a):
         res.append(row)
     out = {'generatedAtKst': now_kst().strftime('%Y-%m-%d %H:%M'), 'stocks': len(pool), 'from': dash(cal[0]), 'to': dash(P['flowDate']), 'used': '/'.join(map(str, OSC_PARAMS)), 'rows': res,
            'note': '시총 상위 표본(현재 상장 종목 기준이라 생존 편향 있음). 신호 다음 거래일 종가 매수, 같은 날 표본 평균 대비 초과수익, 비용 미반영. |t|가 2 미만이면 우연과 구분되지 않는다.'}
-    atomic_write(os.path.join(a.out_dir, 'osc_check.json'), dump_json(out))
     print('\n' + json.dumps(out, ensure_ascii=False, indent=1))
+    bad = check_problems(out, len(cal) - 1 - end)
+    if bad:
+        print('결과를 저장하지 않았습니다(이전 점검 결과 유지): ' + ' / '.join(bad), file=sys.stderr)
+        return 1
+    atomic_write(os.path.join(a.out_dir, 'osc_check.json'), dump_json(out))
     return 0
 
 
@@ -2470,6 +2654,19 @@ def osc_check(a):
 # =====================================================================
 def self_test():
     import unittest
+
+    class At:
+        """시험하는 동안 '지금'을 바꾼다."""
+
+        def __init__(self, *t):
+            self.t = datetime(*t)
+
+        def __enter__(self):
+            self.old = globals()['now_kst']
+            globals()['now_kst'] = lambda: self.t
+
+        def __exit__(self, *a):
+            globals()['now_kst'] = self.old
 
     class T(unittest.TestCase):
         def test_sortino_known_value(self):
@@ -2536,7 +2733,7 @@ def self_test():
             osc = [0.5] * 57 + [-1.0, -2.0, -1.8]
             c = classify_osc(osc, [-1.0] * 60, 25)
             self.assertEqual(c['status'], 'turn')
-            self.assertEqual(c['reasons'], ['오실레이터 상승 반전'])
+            self.assertEqual(c['reasons'], ['오실레이터가 전날보다 상승'])
             c = classify_osc([0.5] * 57 + [-1.0, -2.0, -2.1], [-1.0] * 59 + [2.0], 25)
             self.assertEqual((c['status'], c['flipDays']), ('turn', 1))
 
@@ -2579,6 +2776,11 @@ def self_test():
             self.assertIsNone(mk(consensus={'covered': False})['checks3']['consensus'])
             self.assertEqual(mk(financials={'ok': False, 'op': -1, 'ni': 1, 'debtRatio': 50})['grade'], 'C')
             self.assertEqual(mk(flags=[{'level': 'block', 'label': '투자경고', 'date': None}])['grade'], 'X')
+            x = mk()
+            self.assertIs(x['checks3']['noWarning'], True)
+            score_stage3(x, True, False)                                                     # 경고 목록을 받지 못한 날
+            self.assertIsNone(x['checks3']['noWarning'])
+            self.assertIn('미확인', x['gradeText'])
 
         def test_ten_day_yoy(self):
             def row(m, d, v):
@@ -2654,8 +2856,8 @@ def self_test():
             def st(ind, *ud):
                 return {'indId': ind, 'ud': list(ud)}
             m = [st('a', 0.01, 0.02, 0.03, 0.04, 0.05, 0.5), st('b', -0.01, -0.01, -0.01, -0.01, -0.01, 0.5), st('a', 0.03, 0.04, 0.05, 0.06, 0.07, 0.5), st('c', 0.0, None, None, None, None, 0.5), st('d', 0, 0, 0, 0, 0, 0)]
-            self.assertEqual(theme_industries(m, [[0, 1, 2, 3, 4], [0, 1]], {'a': 7, 'b': 2, 'c': 3, 'd': 9}),
-                             [[7, 2, 4.0, None], [2, 1, -1.0, None], [3, 1, None, None]])     # 종목 많은 순 3개, 5일 미만 상황과 시세가 절반도 없는 업종은 비운다
+            self.assertEqual(theme_industries(m, [[0, 1, 2, 3, 4], [0, 1]], {'a': 7, 'b': 2, 'c': 3, 'd': 9}, [0.01] * 6),
+                             [[7, 2, [4.0, None], [3.0, None]], [2, 1, [-1.0, None], [-2.0, None]], [3, 1, [None, None], [None, None]]])     # 종목 많은 순 3개, 5일 미만 상황과 시세가 절반도 없는 업종은 비운다
 
         def test_us_moves(self):
             # 월·화 KRX. 금요일 미국장(+10%)은 월요일에, 월요일 미국장(-5%)은 화요일에, 화요일 미국장(+2%)은 다음 거래일에 반영된다
@@ -2714,7 +2916,7 @@ def self_test():
                     return ','.join('["202701{:02d}", 1, 1, 1, {}, 10, 1.0]'.format(d, v) for d, v in ((4, 101), (5, 104), (6, 107), (7, 111), (8, 113)))
 
             def bars(c, v, live=False):
-                x, st = C(), {'code': '000010', 'name': '가', 'market': 'KOSPI', 'quote': 113.0}
+                x, st = C(), {'code': '000010', 'name': '가', 'market': 'KOSPI', 'quote': 113.0, 'val': 1.0, 'halt': False}
                 x.c, x.v = c, v
                 load_bars(x, st, cal, live)
                 return st['close'], st['priceSrc']
@@ -2724,11 +2926,32 @@ def self_test():
             self.assertEqual(bars([100, 104, 107, 111, None], [5, 5, 5, 5, None], True), ([100, 104, 107, 111, 113], 'yahoo'))   # 장중에 오늘 값이 아직 없으면 현재가
             self.assertEqual(mend({1: (100.0, 5.0)}, {}), {1: (100.0, 5.0)})       # 네이버가 막히면 야후 그대로
 
+        def test_bars_right_after_close(self):
+            cal = [20270104, 20270105, 20270106, 20270107, 20270108]
+
+            class C(Ctx):       # 야후와 네이버 모두 오늘(1월 8일) 일봉이 아직 없다
+                def fetch_json(self, url, **kw):
+                    return {'chart': {'result': [{'timestamp': [int((datetime(2027, 1, d) - datetime(1970, 1, 1)).total_seconds()) for d in (4, 5, 6, 7)], 'indicators': {'quote': [{'close': [100, 104, 107, 111], 'volume': [5] * 4}]}}]}}
+
+                def fetch(self, url, **kw):
+                    return ','.join('["202701{:02d}", 1, 1, 1, {}, 10, 1.0]'.format(d, v) for d, v in ((4, 101), (5, 104), (6, 107), (7, 111)))
+
+            def bars(**k):
+                st = dict({'code': '000010', 'name': '가', 'market': 'KOSPI', 'quote': 113.0, 'val': 1.13, 'halt': False}, **k)
+                load_bars(C(), st, cal)
+                return st['close'][-1], round(st['vol'][-1]), st['priceSrc']
+            with At(2027, 1, 8, 15, 52):
+                self.assertEqual(bars(), (113.0, 1000000, 'naver'))         # 어제 종가로 두지 않고 현재가를 쓴다
+                self.assertEqual(bars(val=0.0), (None, 0, 'yahoo'))         # 오늘 거래가 없었으면 비워 둔다
+                self.assertEqual(bars(halt=True), (None, 0, 'yahoo'))
+            with At(2027, 1, 11, 8, 17):
+                self.assertEqual(bars(), (None, 0, 'yahoo'))                # 다음 날 아침의 현재가는 그날 종가가 아니다
+
         def test_universe_loader(self):
             cal = [20270104, 20270105, 20270106, 20270107, 20270108]
             ts = [int((datetime(2027, 1, d) - datetime(1970, 1, 1)).total_seconds()) for d in (4, 5, 6, 7, 8)]
-            good, full = [100.0, None, 120.0, 121.0, 122.0], [100.0, 110.0, 120.0, 121.0, 122.0]
-            spark = {'000071': [100.0, 110.0, 120.0, 121.0, None], '000072': [None] * 4 + [122.0], '000073': [80.0, None, 120.0, 121.0, 122.0], '000074': [100.0, 110.0, 120.0, 121.0, 95.0]}
+            gap, full, naver = [100.0, None, 120.0, 121.0, 122.0], [100.0, 110.0, 120.0, 121.0, 122.0], [50.0, None, 60.0, 61.0, 62.0]
+            spark = {'000011': full, '000071': [100.0, 110.0, 120.0, 121.0, None], '000072': [None] * 4 + [122.0], '000073': [80.0, None, 120.0, 121.0, 122.0], '000074': [100.0, 110.0, 120.0, 121.0, 95.0]}
             asked = []
 
             class C(Ctx):
@@ -2736,29 +2959,117 @@ def self_test():
                     if '/chart/' in url:
                         code = url.split('/chart/')[1][:6]
                         asked.append(code)
-                        return None if code == '000030' else {'chart': {'result': [{'timestamp': ts, 'indicators': {'quote': [{'close': full, 'volume': [1] * 5}]}}]}}
-                    return {k: {'timestamp': ts, 'close': spark.get(k[:6], good)} for k in url.split('symbols=')[1].split('&')[0].split(',') if k[:6] != '000030'}
+                        return None if code in ('000030', '000031') else {'chart': {'result': [{'timestamp': ts, 'indicators': {'quote': [{'close': full, 'volume': [1] * 5}]}}]}}
+                    return {k: {'timestamp': ts, 'close': spark.get(k[:6], gap)} for k in url.split('symbols=')[1].split('&')[0].split(',') if k[:6] != '000030'}
 
                 def fetch(self, url, **kw):
                     return ','.join('["202701{:02d}", 1, 1, 1, {}, 10, 1.0]'.format(d, v) for d, v in ((4, 50), (6, 60), (7, 61), (8, 62)))
 
             def st(code, mk='KOSPI', **k):
-                return dict({'code': code, 'name': code, 'market': mk, 'cap': 1000.0, 'spac': False, 'pref': False, 'halt': False, 'quote': 130.0}, **k)
-            pool = [st('000010'), st('000020', 'KOSDAQ', cap=400.0), st('000030', 'KOSDAQ'), st('000040', halt=True), st('000050'), st('000060', spac=True), st('000065', pref=True)]
-            u = load_universe(C(), [{'name': '가', 'stocks': pool}, {'name': '기타', 'stocks': [st('000090')]}], cal, False)
-            naver = [50.0, None, 60.0, 61.0, 62.0]
-            self.assertEqual({s['code']: s['uc'] for s in u}, dict({k: good for k in ('000010', '000040', '000050')}, **{'000030': naver}))    # 시총 미달·스팩·우선주·기타 제외, 야후에 없는 종목은 네이버
-            self.assertEqual(asked, ['000030'])                             # 멀쩡한 종목은 다시 묻지 않는다
-            self.assertTrue(all('close' not in s for s in u))               # 1·2단계가 쓰는 칸은 그대로 둔다
-            u = load_universe(C(), [{'name': '가', 'stocks': [st('000010'), st('000040', halt=True)]}], cal, True)
-            self.assertEqual([s['uc'][-1] for s in u], [130.0, 122.0])      # 장중에는 현재가, 거래정지 종목은 그대로
+                return dict({'code': code, 'name': code, 'market': mk, 'cap': 1000.0, 'spac': False, 'pref': False, 'halt': False, 'quote': 130.0, 'val': 1.0}, **k)
+
+            def load(stocks, live=False, x=None):
+                x = x or C()
+                del asked[:]
+                return {s['code']: s['uc'] for s in repair_universe(x, load_universe(x, [{'name': '가', 'stocks': stocks}, {'name': '기타', 'stocks': [st('000090')]}], cal, live), cal, live)}
+            u = load([st('000010'), st('000011'), st('000020', 'KOSDAQ', cap=400.0), st('000030', 'KOSDAQ'), st('000031'), st('000040', halt=True), st('000050', close=full), st('000060', spac=True), st('000065', pref=True)])
+            self.assertEqual(u, {'000010': full, '000011': full, '000030': naver, '000031': gap, '000040': gap, '000050': gap})    # 시총 미달·스팩·우선주·기타 제외. 종목별 일봉도 막히면 일괄 시세, 그마저 없으면 네이버
+            self.assertEqual(sorted(asked), ['000010', '000030', '000031'])         # 빠진 날이 없거나, 거래정지거나, 이미 받은 종목은 다시 묻지 않는다
+            self.assertEqual(load([st('000010'), st('000040', halt=True)], True), {'000010': full[:4] + [130.0], '000040': gap})      # 장중에는 현재가, 거래정지 종목은 그대로
             x = C()
-            u = load_universe(x, [{'name': '가', 'stocks': [st('000030', 'KOSDAQ')]}], cal, False)
-            self.assertEqual(u[0]['uc'], naver)                             # 야후가 막히면 네이버 일봉
+            self.assertEqual(load([st('000030', 'KOSDAQ')], False, x), {'000030': naver})        # 야후가 막히면 네이버 일봉
             self.assertTrue(x.warnings)
-            weak = [st(c) for c in ('000071', '000072', '000073', '000074')]    # 마지막 날 없음, 하루치뿐, 중간이 비어 튀어 보임, 가격 수준이 다름
-            self.assertEqual([s['uc'] for s in load_universe(C(), [{'name': '가', 'stocks': weak}], cal, False)], [full] * 4)
-            self.assertEqual([s['uc'] for s in load_universe(C(), [{'name': '가', 'stocks': [st('000072')]}], cal, True)], [full[:4] + [130.0]])   # 장중에도 과거는 채우고 마지막은 현재가
+            weak = ('000071', '000072', '000073', '000074')     # 마지막 날 없음, 하루치뿐, 중간이 비어 튀어 보임, 가격 수준이 다름
+            self.assertEqual(load([st(c) for c in weak]), {c: full for c in weak})
+            self.assertEqual(load([st('000072')], True), {'000072': full[:4] + [130.0]})      # 장중에도 과거는 채우고 마지막은 현재가
+
+        def test_flow_date_needs_most_stocks(self):
+            def st(cap, *days):
+                return {'cap': cap, 'flow': {d: (1.0, 1.0) for d in days}}
+            old, new = 20270105, 20270106
+            self.assertEqual(flow_date([st(1, old, new)] * 34 + [st(1, old)] * 66), old)      # 저녁에 셋 중 하나만 갱신된 날짜는 쓰지 않는다
+            self.assertEqual(flow_date([st(1, old, new)] * 95 + [st(1, old)] * 5), new)
+            self.assertEqual(flow_date([st(1, old, new)] * 99 + [st(50, old)]), old)          # 시총이 큰 종목이 빠져도 앞 날짜를 쓴다
+            self.assertEqual(flow_date([st(1, new), {'cap': 9, 'flow': {}}]), new)            # 조회에 실패한 종목은 세지 않는다
+            self.assertIsNone(flow_date([]))
+
+        def test_market_not_open_yet(self):
+            days = [datetime(2027, 1, 4) - timedelta(days=i) for i in range(140)]
+
+            class C(Ctx):
+                def fetch_json(self, url, **kw):
+                    return self.now if 'realtime' in url else [{'localDate': str(ymd(d)), 'closePrice': '100'} for d in days]
+
+            def run(t, now):
+                x, P = C(), {}
+                x.now = now
+                with At(2027, 1, 4, *t):
+                    return setup_market(x, P), P['cal'][-1]
+            shut = {'datas': [{'marketStatus': 'CLOSE', 'localTradedAt': '2026-12-30T20:15:00+09:00'}]}
+            self.assertEqual(run((9, 37), shut), (False, 20270103))              # 10시에 여는 날: 오늘 칸을 버리고 전 거래일로 계산한다
+            self.assertEqual(run((8, 17), shut), (False, 20270103))
+            self.assertEqual(run((10, 37), {'datas': [{'marketStatus': 'OPEN', 'localTradedAt': '2027-01-04T10:37:01+09:00'}]}), (True, 20270104))
+            self.assertEqual(run((15, 35), {'datas': [{'marketStatus': 'CLOSE', 'localTradedAt': '2027-01-04T15:30:01+09:00'}]}), (True, 20270104))
+            self.assertEqual(run((11, 0), None), (True, 20270104))               # 확인하지 못하면 시각만으로 판단한다
+            self.assertEqual(run((15, 52), shut), (False, 20270104))
+
+        def test_krx_warnings(self):
+            def tr(code, name, day):
+                return '<tr><td>1</td><td title="{1}"><a onclick="companysummary_open(\'{0}\')">{1}</a></td><td></td><td class="txc">2026-12-30</td><td class="txc">{2}</td></tr>'.format(code, name, day)
+
+            class C(Ctx):
+                def reach(self, url):
+                    return self.kind is not None
+
+                def fetch(self, url, **kw):
+                    return self.kind
+
+                def fetch_json(self, url, **kw):
+                    return {'stocks': []} if 'management' in url else self.naver
+            x = C()
+            x.kind, x.naver = '<tr><th>번호</th></tr>' + tr('00454', '가나다우', '2026-12-17') + tr('00001', '라마바', '2027-01-04'), None
+            with At(2026, 12, 31, 12, 0):
+                self.assertEqual([(c, n, w['label'], w['date']) for c, n, w in load_krx_warnings(x)][:2], [('00454', '가나다우', '투자위험', '2026-12-17'), ('00001', '라마바', '투자위험 예정', '2027-01-04')])
+                self.assertTrue(x.krx_ok and not x.warnings)
+                x = C()
+                x.kind, x.naver = None, [{'itemcode': '000010', 'itemname': '라마바'}]       # KIND가 막히면 네이버의 현재 지정 목록
+                self.assertEqual([(c, w['label'], w['level']) for c, _, w in load_krx_warnings(x)], [('000010', '투자위험', 'block'), ('000010', '투자경고', 'block'), ('000010', '투자주의', 'info')])
+                self.assertTrue(x.krx_ok and '투자위험·투자경고·투자주의' in x.warnings[0])
+                self.assertTrue(x.krx_src.startswith('네이버'))
+                x = C()
+                x.kind, x.naver = None, None
+                self.assertEqual((load_krx_warnings(x), x.krx_ok), ([], False))              # 둘 다 막히면 '없음'이 아니라 '모름'
+                x = C()
+                x.kind, x.naver = '', []
+                self.assertEqual((load_krx_warnings(x), x.krx_ok), ([], True))               # 지정된 종목이 정말 없는 날
+
+        def test_match_warnings(self):
+            w = [{'level': 'block', 'label': str(i), 'date': None} for i in range(4)]
+            secs = [{'stocks': [{'code': '004540', 'name': '가나다'}, {'code': '004545', 'name': '가나다우'}]}, {'stocks': [{'code': '950200', 'name': '소마젠'}, {'code': '000660', 'name': 'SK하이닉스'}]}]
+            rows = [('00454', '가나다우', w[0]), ('USA15', '소마젠', w[1]), ('00066', '에스케이하이닉스', w[2]), ('000660', 'SK하이닉스', w[3]), ('00066', '에스케이하이닉스', w[2])]
+            self.assertEqual(match_warnings(rows, secs), {'004545': [w[0]], '950200': [w[1]], '000660': [w[2], w[3]]})     # 이름 → 코드 순서로 찾고 같은 경고는 한 번만
+            self.assertEqual(match_warnings(rows[:1], [{'stocks': [{'code': '004540', 'name': '가나다'}]}]), {})             # 우선주 지정을 보통주에 붙이지 않는다
+
+        def test_blocked_site_is_skipped(self):
+            def run(ex):
+                class C(Ctx):
+                    def read(self, *a):
+                        self.n += 1
+                        raise ex
+                x = C()
+                x.n = 0
+                for _ in range(30):
+                    self.assertIsNone(x.fetch('https://x.test/a?key=secret', tries=1))
+                self.assertNotIn('secret', ' '.join(x.failed))
+                return x.n, x.stats['x.test']['failures']
+            self.assertEqual(run(ConnectionResetError()), (20, 30))                                             # 잇달아 막히면 나머지는 묻지 않는다
+            self.assertEqual(run(urllib.error.HTTPError('https://x.test/a', 404, '', None, None)), (30, 30))    # 없는 주소는 막힌 것이 아니다
+
+        def test_check_problems(self):
+            def out(n, sig, t=0.3):
+                return {'used': 'a', 'stocks': n, 'rows': [{'params': 'b'}, {'params': 'a', 'turn': {'h10': {'n': sig, 't': t, 'excessPct': 0.1}}}]}
+            self.assertEqual(check_problems(out(200, 1800), 1), [])
+            self.assertEqual([len(check_problems(*x)) for x in ((out(0, 0, None), 0), (out(200, 299), 0), (out(200, 1800, None), 0), (out(200, 1800), 6))], [2, 1, 1, 1])
 
         def test_reuse_exports(self):
             c = Ctx()
@@ -2821,6 +3132,8 @@ def print_summary(d):
     print('\n[참고] 수급 중립·강세:', ', '.join(st[x]['name'] for x in d['alternates']) or '없음')
     for w in d['warnings']:
         print(' ! ' + w)
+    if d['fetch'].get('failedSamples'):
+        print('실패한 조회: ' + ', '.join(k + (' ×{}'.format(n) if n > 1 else '') for k, n in Counter(d['fetch']['failedSamples']).most_common(15)))
 
 
 def main():
