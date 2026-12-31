@@ -68,6 +68,7 @@ jobs:
         run: |
           mkdir -p out && cp osc_check.json out/
           curl -fsS --retry 2 --max-time 60 -o out/dashboard_data.json "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/data.json" || echo "직전 배포본 없음"
+          cp out/dashboard_data.json prev.json || true
 
       - name: 계산
         if: steps.day.outputs.run == 'true'
@@ -78,7 +79,7 @@ jobs:
 
       - name: 사이트 만들기
         if: steps.day.outputs.run == 'true'
-        run: python build_site.py --data out/dashboard_data.json --out site
+        run: python build_site.py --data out/dashboard_data.json --out site --prev prev.json
 
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: steps.day.outputs.run == 'true'

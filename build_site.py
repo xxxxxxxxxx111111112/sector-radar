@@ -27,6 +27,7 @@ NAME = '주도업종 레이더'
 DESC = '코스피·코스닥 주도업종과 소속 기업, 시장 상황별로 오른 업종과 테마, 수급 빈집 종목을 한 화면에서 봅니다.'
 # 공개 파일에 있으면 안 되는 항목: 증권사 추정치·목표주가·리포트, 재무 금액, 테마 전체 구성, 내부 진단값
 BANNED = {'fy', 'target', 'opinion', 'analysts', 'brokers', 'targetUps30d', 'targetDowns30d', 'reports', 'summary', 'op', 'ni', 'debtRatio', 'reserveRatio', 'm', 'byHost', 'failedSamples', 'samples'}
+CORE, MAX_CORE_FAIL = 'm.stock.naver.com', 0.08
 MAX_FAIL = 0.10            # 조회 실패가 이보다 많으면 올리지 않고 기존 화면을 둔다
 BG, GRAY, RED = (20, 23, 27), (138, 147, 158), (226, 87, 93)
 BARS = [(8, 18, 12, 24, GRAY), (14, 13, 18, 24, GRAY), (20, 8, 24, 24, RED)]   # 32칸 눈금의 (왼쪽, 위, 오른쪽, 아래, 색)
@@ -100,8 +101,8 @@ def banned_keys(o, path=''):
             yield from banned_keys(x, path)
 
 
-def problems(d):
-    """올리면 안 될 만큼 비어 있는 결과를 걸러 낸다. 하나라도 있으면 기존 사이트를 그대로 둔다."""
+def problems(d, prev=None):
+    """올리면 안 될 만큼 비어 있거나 직전 배포본보다 오래된 결과를 걸러 낸다. 하나라도 있으면 기존 사이트를 그대로 둔다."""
     c, f = d['counts'], d['fetch']
     out = []
     if d.get('schemaVersion') != sm.SCHEMA_VERSION:
@@ -112,11 +113,24 @@ def problems(d):
         out.append('비교한 업종 {}개, 분석한 종목 {}개로 너무 적습니다'.format(c['sectorsCompared'], c['stage2Analyzed']))
     if f['failures'] > f['requests'] * MAX_FAIL:
         out.append('조회 {}건 중 {}건 실패'.format(f['requests'], f['failures']))
+    h = (f.get('byHost') or {}).get(CORE) or {}
+    if h.get('failures', 0) > h.get('requests', 0) * MAX_CORE_FAIL:      # 수급·업종·테마가 모두 여기서 온다
+        out.append('{} 조회 {}건 중 {}건 실패'.format(CORE, h['requests'], h['failures']))
+    n = len((d.get('market') or {}).get('themes') or [])
+    if d.get('market') and n < sm.MIN_THEMES:
+        out.append('테마가 {}개뿐입니다'.format(n))
+    if prev and prev.get('schemaVersion') == d.get('schemaVersion'):
+        for k, name in (('tradeDay', '시세 기준일'), ('flowDate', '수급 기준일')):
+            if (d.get(k) or '') < (prev.get(k) or ''):
+                out.append('{}이 직전 배포본보다 오래됐습니다({} < {})'.format(name, d.get(k), prev[k]))
+        a, b = (len((((x.get('market') or {}).get('universe') or {}).get('rows')) or []) for x in (d, prev))
+        if a < b * 0.9:
+            out.append('전 종목 수가 직전 배포본 {}개에서 {}개로 줄었습니다'.format(b, a))
     return out
 
 
-def build(data, out, repo='', force=False):
-    bad = problems(data)
+def build(data, out, repo='', force=False, prev=None):
+    bad = problems(data, prev)
     if bad and not force:
         raise SystemExit('사이트를 만들지 않았습니다: ' + ' / '.join(bad))
     pub = sm.public_copy(data)
@@ -182,8 +196,16 @@ def self_test():
         def test_problems(self):
             d = {'schemaVersion': sm.SCHEMA_VERSION, 'market': {}, 'counts': {'sectorsCompared': 70, 'stage2Analyzed': 120}, 'fetch': {'requests': 100, 'failures': 11}}
             self.assertEqual(len(problems(d)), 2)
-            d['market'], d['fetch']['failures'] = {'x': 1}, 10
+            d['market'], d['fetch']['failures'] = {'themes': [0] * 260, 'universe': {'rows': [0] * 1800}}, 10
+            d.update(tradeDay='2027-01-04', flowDate='2026-12-30')
             self.assertEqual(problems(d), [])
+            self.assertEqual(problems(d, d), [])
+            self.assertEqual(problems(d, {'schemaVersion': -1, 'tradeDay': '2099-01-01'}), [])      # 형식이 바뀐 배포본과는 견주지 않는다
+            p = dict(d, tradeDay='2027-01-05', flowDate='2027-01-04', market={'universe': {'rows': [0] * 2100}})
+            self.assertEqual(len(problems(d, p)), 3)
+            d['market'] = {'themes': [0] * 9}
+            d['fetch']['byHost'] = {CORE: {'requests': 100, 'failures': 9}}
+            self.assertEqual(len(problems(d)), 2)
     r = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(T))
     return 0 if r.wasSuccessful() else 1
 
@@ -196,6 +218,7 @@ def main():
     p.add_argument('--data', default=os.path.join(HERE, 'data', 'dashboard_data.json'))
     p.add_argument('--out', default=os.path.join(HERE, 'site'))
     p.add_argument('--repo', default=os.environ.get('GITHUB_REPOSITORY', ''), help='소유자/저장소 이름')
+    p.add_argument('--prev', default='', help='직전 배포본 data.json. 이보다 오래되거나 크게 줄었으면 만들지 않는다')
     p.add_argument('--force', action='store_true', help='자료가 부족해도 만든다(시험용)')
     p.add_argument('--trading-day', action='store_true')
     p.add_argument('--self-test', action='store_true')
@@ -208,7 +231,7 @@ def main():
         return 0
     with open(a.data, encoding='utf-8') as f:
         data = json.load(f)
-    size = build(data, a.out, a.repo, a.force)
+    size = build(data, a.out, a.repo, a.force, sm.read_json(a.prev) if a.prev else None)
     print('{} 계산분으로 사이트를 만들었습니다: {}'.format(data['generatedAtKst'], ', '.join('{} {:,}B'.format(k, v) for k, v in size.items())))
     return 0
 

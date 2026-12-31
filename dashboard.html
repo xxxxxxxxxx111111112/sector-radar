@@ -637,6 +637,7 @@ function head(){
   const d=D(); if(d) $('asof').innerHTML=`<b>${md(d.tradeDay)}${d.live?' '+esc(d.generatedAtKst.slice(11,16))+' 장중':' 종가'}</b> <span class="w">· 수급 ${md(d.flowDate)} 확정 · ${md(d.generatedAtKst)} ${esc(d.generatedAtKst.slice(11,16))} 계산</span>`;
   const n=S.notice; let h=n?`<div class="note${n.bad?' bad':''}" role="${n.bad?'alert':'status'}">${esc(n.text)}${n.link?` <a href="${esc(n.link)}"${/^http/.test(n.link)?' target="_blank" rel="noopener noreferrer"':''} data-act="${n.act||''}">${esc(n.label||n.link)}</a>`:''}</div>`:'';
   if(late()) h+=`<div class="note gold"><b>${day(d.tradeDay)} 자료입니다.</b> ${CFG.static?'자동 갱신이 늦어지고 있어 그 뒤 거래일은 아직 반영되지 않았습니다.':'그 뒤 거래일은 아직 반영되지 않았습니다. "업데이트"를 누르면 새로 계산합니다.'}</div>`;
+  if(d&&d.gaps) h+=d.gaps.map(x=>`<div class="note bad">${esc(x)}</div>`).join('');
   $('notice').innerHTML=h; $('foot').textContent=d?`${d.generatedAtKst} 계산 · 시세 ${d.tradeDay}`:'';
 }
 /* 상세가 열려 있으면 그 안에 띄운다(열린 상세 밖은 누를 수 없다) */
