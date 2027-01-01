@@ -24,9 +24,9 @@ import sector_muse as sm  # noqa: E402
 
 WORKFLOW = 'update.yml'
 NAME = '주도업종 레이더'
-DESC = '시장 추세와 주식 비중, 핵심 섹터의 타겟 기업, 주도업종과 테마를 한 화면에서 봅니다. 공개 데이터로 계산합니다.'
+DESC = '시황, 추세가 있는 섹터, 기업의 수급과 이동평균선, 주도업종과 테마를 한 화면에서 봅니다. 공개 데이터로 계산합니다.'
 # 공개 파일에 있으면 안 되는 항목: 증권사 추정치·목표주가·리포트, 재무 금액, 테마 전체 구성, 내부 진단값
-BANNED = {'fy', 'target', 'opinion', 'analysts', 'brokers', 'targetUps30d', 'targetDowns30d', 'reports', 'summary', 'op', 'ni', 'debtRatio', 'reserveRatio', 'm', 'byHost', 'failedSamples', 'samples'}
+BANNED = {'fy', 'target', 'opinion', 'analysts', 'brokers', 'targetUps30d', 'targetDowns30d', 'reports', 'summary', 'op', 'ni', 'debtRatio', 'reserveRatio', 'm', 'ic', 'top', 'byHost', 'failedSamples', 'samples'}
 CORE, MAX_CORE_FAIL = 'm.stock.naver.com', 0.08
 MAX_FAIL = 0.10            # 조회 실패가 이보다 많으면 올리지 않고 기존 화면을 둔다
 BG, GRAY, RED = (20, 23, 27), (138, 147, 158), (226, 87, 93)
@@ -109,6 +109,9 @@ def problems(d, prev=None):
         out.append('데이터 형식 버전이 다릅니다')
     if not d.get('market'):
         out.append('시장·테마 자료가 없습니다')
+    r = d.get('rotation') or {}
+    if not r.get('sectors') or not r.get('lineDates') or not isinstance(r.get('rows'), list) or (r.get('rules') or {}).get('ver') != sm.ROT_RULES['ver']:
+        out.append('로테이션 자료가 없거나 형식이 다릅니다')
     if c['sectorsCompared'] < 40 or c['stage2Analyzed'] < 20:
         out.append('비교한 업종 {}개, 분석한 종목 {}개로 너무 적습니다'.format(c['sectorsCompared'], c['stage2Analyzed']))
     if f['failures'] > f['requests'] * MAX_FAIL:
@@ -194,12 +197,13 @@ def self_test():
             self.assertEqual(list(banned_keys({'a': [{'target': 1}, {'b': {'fy': []}}]})), ['/a/target', '/a/b/fy'])
 
         def test_problems(self):
-            d = {'schemaVersion': sm.SCHEMA_VERSION, 'market': {}, 'counts': {'sectorsCompared': 70, 'stage2Analyzed': 120}, 'fetch': {'requests': 100, 'failures': 11}}
+            d = {'schemaVersion': sm.SCHEMA_VERSION, 'rotation': {'sectors': [0], 'rows': [], 'lineDates': [0], 'rules': sm.ROT_RULES}, 'market': {}, 'counts': {'sectorsCompared': 70, 'stage2Analyzed': 120}, 'fetch': {'requests': 100, 'failures': 11}}
             self.assertEqual(len(problems(d)), 2)
             d['market'], d['fetch']['failures'] = {'themes': [0] * 260, 'universe': {'rows': [0] * 1800}}, 10
             d.update(tradeDay='2027-01-04', flowDate='2026-12-30')
             self.assertEqual(problems(d), [])
             self.assertEqual(problems(d, d), [])
+            self.assertEqual([len(problems(dict(d, rotation=r))) for r in (None, {'sectors': []}, dict(d['rotation'], rules={'ver': 4}), dict(d['rotation'], rows=None), dict(d['rotation'], lineDates=[]))], [1] * 5)
             self.assertEqual(problems(d, {'schemaVersion': -1, 'tradeDay': '2099-01-01'}), [])      # 형식이 바뀐 배포본과는 견주지 않는다
             p = dict(d, tradeDay='2027-01-05', flowDate='2027-01-04', market={'universe': {'rows': [0] * 2100}})
             self.assertEqual(len(problems(d, p)), 3)
