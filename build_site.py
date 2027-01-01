@@ -24,7 +24,7 @@ import sector_muse as sm  # noqa: E402
 
 WORKFLOW = 'update.yml'
 NAME = '주도업종 레이더'
-DESC = '코스피·코스닥 주도업종과 소속 기업, 시장 상황별로 오른 업종과 테마, 수급 빈집 종목을 한 화면에서 봅니다.'
+DESC = '시장 추세와 주식 비중, 핵심 섹터의 타겟 기업, 주도업종과 테마를 한 화면에서 봅니다. 공개 데이터로 계산합니다.'
 # 공개 파일에 있으면 안 되는 항목: 증권사 추정치·목표주가·리포트, 재무 금액, 테마 전체 구성, 내부 진단값
 BANNED = {'fy', 'target', 'opinion', 'analysts', 'brokers', 'targetUps30d', 'targetDowns30d', 'reports', 'summary', 'op', 'ni', 'debtRatio', 'reserveRatio', 'm', 'byHost', 'failedSamples', 'samples'}
 CORE, MAX_CORE_FAIL = 'm.stock.naver.com', 0.08

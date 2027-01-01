@@ -51,7 +51,16 @@ COND_DAYS = 120            # '시장 상황별' 성과를 재는 거래일 수
 COND_MIN = 5               # 이보다 적은 날만 해당하는 상황은 평균을 내지 않는다
 HIST_DAYS = 20             # 주도업종 순위를 되짚는 거래일 수
 SERIES_DAYS = 60           # 종목 상세 화면의 주가·오실레이터 그림 길이
-FLOW_FINAL_HM = 1850       # 당일 기관·외국인 확정 수급을 쓰기 시작하는 시각
+# 로테이션 화면
+ROT_HIST = 35              # 핵심 섹터와 종목 상태를 며칠 전부터 이어서 따지는가
+ROT_GAUGE = 120            # 주식 비중을 며칠 전부터 이어서 따지는가
+PASS, FAIL = 1.0, 0.0      # 섹터 소르티노 합격선, 핵심 섹터에서 빼는 선
+W_STEP, W_GAP = 20, 12     # 주식 비중 단위(%), 계산값이 지금 비중과 이만큼(%p) 벌어져야 바꾼다
+CORE_MAX, CORE_KEEP = 4, 8 # 핵심 섹터 수, 이 순위 밖으로 밀리면 뺀다
+TARGETS, TARGET_VALUE = 5, 50.0      # 섹터마다 타겟 기업 수, 20일 평균 거래대금 하한(억원)
+EMPTY, FULL = 25.0, 75.0   # 수급이 비었다, 찼다고 보는 60일 백분위
+ROT_SLOTS = 10             # 한 종목 한도 = 주식 비중 ÷ 이 값
+FLOW_FINAL_HM = 1850      # 당일 기관·외국인 확정 수급을 쓰기 시작하는 시각
 # 주말이 아닌 KRX 휴장일(2027년까지). 목록이 끝나면 주말만 건너뛴다.
 KRX_HOLIDAYS = {20261225, 20261231, 20270101, 20270208, 20270209, 20270301, 20270503, 20270505, 20270513, 20270719,
                 20270816, 20270914, 20270915, 20270916, 20271004, 20271011, 20271227, 20271231}
@@ -1686,8 +1695,13 @@ def stage1(ctx, P, secs, warns, live):
     w = stage1_weights(P)
     now = score_sectors(P, rows)
     # 과거 순위: 지금의 구성종목으로 그날 저녁까지의 시세·수급만 써서 같은 계산을 반복한다
-    hist = [rank_order([x['score'] for x in score_sectors(P, [sector_features(P, c, n - t) for c in calc])]) for t in range(HIST_DAYS, 0, -1)]
-    hist.append(rank_order([x['score'] for x in now]))
+    ranks = {n: rank_order([x['score'] for x in now])}
+    at = cal.index(P['flowDate']) + 1
+    for end in sorted({n - t for t in range(1, HIST_DAYS + 1)} | {at - t for t in range(ROT_HIST)}):
+        if end not in ranks:
+            ranks[end] = rank_order([x['score'] for x in score_sectors(P, [sector_features(P, c, end) for c in calc])])
+    hist = [ranks[n - t] for t in range(HIST_DAYS, -1, -1)]
+    P['calc'], P['ranks'] = calc, ranks
     for i, r in enumerate(rows):
         r.update(now[i])
         r['checks'] = {'rs': (r['rs60'] or 0) > 0 and (r['rs20'] or 0) > 0, 'sortino': (r['sortino'] or 0) > 0 or bool(r['sortinoNote'] and (r['annRet'] or 0) > P['rf']),
@@ -1845,6 +1859,383 @@ def stage2(ctx, P, leaders, by, warns, live):
     order = {'turn': 0, 'deep': 1, 'zone': 2, 'none': 3}
     rows.sort(key=lambda r: (order[r['status']], r['oscPct'], r['code']))
     return rows, excluded
+
+
+# =====================================================================
+# 로테이션: 시장 추세 → 주식 비중 → 핵심 섹터 → 타겟 기업
+# =====================================================================
+# 화면 규칙 그대로 과거에 적용한 결과(2027-01-01 시험). 현재 상장 종목만으로 한 시험이라 실제보다 좋게 나올 수 있다.
+# year는 연 수익률 %, fall은 최대 낙폭 %. range는 비중 단위·자리 수를 바꾼 tries가지 설정의 연 수익률 범위다.
+ROT_CHECK = {
+    'market': {'from': '2017-11-13', 'to': '2026-12-30', 'year': 14.4, 'fall': -22.6, 'holdYear': 12.6, 'holdFall': -50.5, 'avgWeight': 51},
+    'stock': {'from': '2022-06-27', 'to': '2026-12-30', 'trades': 529, 'win': 39, 'mean': 0.86, 'median': -1.53, 'days': 6.6, 't': 1.3, 'year': 9.1, 'fall': -15.1, 'kospiYear': 19.2, 'kospiFall': -48.5, 'range': [5.1, 16.4], 'tries': 10}}
+ROT_RULES = {'ver': 4, 'pass': PASS, 'fail': FAIL, 'step': W_STEP, 'gap': W_GAP, 'coreMax': CORE_MAX, 'coreKeep': CORE_KEEP, 'targets': TARGETS, 'valueEok': TARGET_VALUE, 'empty': EMPTY, 'full': FULL, 'slots': ROT_SLOTS, 'histDays': ROT_HIST}
+
+
+def sortino_mark(r, rf):
+    """합격 판정에 쓰는 소르티노. 하방변동이 없어 비율을 낼 수 없으면 무위험수익률을 넘었는지로 +∞/-∞를 준다."""
+    s = sortino(r, rf)
+    if s['ratio'] is not None:
+        return s['ratio']
+    return float('inf') if s['annRet'] is not None and s['annRet'] > rf else float('-inf')
+
+
+def weight_raw(share, above):
+    """합격 비율(0~1)과 코스피가 웃도는 이동평균선 수(0~3) → 주식 비중 계산값(%)."""
+    return (clip((share - 0.2) / 0.4, 0, 1) + above / 3.0) * 50
+
+
+def weight_path(raw, start=None):
+    """W_STEP 단위로 반올림한 비중. 계산값이 지금 비중에서 W_GAP 이상 벌어진 날만 바꿔 잦은 변경을 막는다. start=(번호, 비중)이면 그날 값을 이어받는다."""
+    cur, out = None, []
+    for t, x in enumerate(raw):
+        if start and t == start[0]:
+            cur = start[1]
+        elif cur is None or abs(x - cur) >= W_GAP - 1e-9:
+            cur = int(x / W_STEP + 0.5 + 1e-9) * W_STEP
+        out.append(cur)
+    return out
+
+
+def trend_name(share):
+    return '상승' if share >= 0.6 else '중립' if share >= 0.4 else '하락'
+
+
+def core_path(days, start=None):
+    """날마다 [(순위, 소르티노), …](업종 순서 고정) → 날마다 핵심 섹터 번호 목록.
+
+    이미 들어온 섹터는 순위 CORE_KEEP 안이고 소르티노가 FAIL 이상이면 유지하고, 빈자리만 합격한 섹터로 순위대로 채운다. start=(번호, 섹터 번호들)이면 그날 값을 이어받는다.
+    """
+    cur, out = [], []
+    for t, row in enumerate(days):
+        if start and t == start[0]:
+            cur = list(start[1])
+            out.append(list(cur))
+            continue
+        cur = [i for i in cur if row[i][0] <= CORE_KEEP and row[i][1] >= FAIL]
+        for i in sorted(range(len(row)), key=lambda i: row[i][0]):
+            if len(cur) >= CORE_MAX or row[i][0] > CORE_KEEP:
+                break
+            if i not in cur and row[i][1] >= PASS:
+                cur.append(i)
+        out.append(list(cur))
+    return out
+
+
+def flat():
+    """보유 없음. at: 산 날 번호(체결일), left: 남은 비율, size: 산 금액(전체 투자금의 %), out: 팔기로 한 이유, cut: 절반 팔기로 함(둘 다 다음 거래일에 체결되기 전까지)."""
+    return {'at': None, 'left': 0.0, 'size': 0.0, 'out': None, 'cut': False}
+
+
+def step(days, t, h):
+    """종목 하나의 t번째 날 저녁 판단 (할 일, 이유). 보유 상태 h를 그날까지 넘긴다. 사기는 후보로만 돌려준다(한도는 portfolio가 본다).
+
+    days: 날마다 {fill: 수급 채움 0~100, rise/fall: 오실레이터가 전날보다 오름/내림, neg: 오실레이터 음수, above/below: 20일선 위/아래, traded: 그날 거래됨,
+    core: 핵심 섹터, open: 주식 비중 > 0, block: 투자경고 등, target: 그날의 타겟 기업}.
+    타겟 여부와 경고는 새로 살 때만 본다. 산 뒤에는 타겟에서 밀려도 팔기 신호까지 이어서 따진다.
+    """
+    x = days[t]
+    if not x.get('traded', True):
+        if h['at'] == t:             # 사기로 한 날 거래가 없었으면 사지 못한 것이다
+            h.update(flat())
+        elif h['out']:               # 팔기로 한 날 거래가 없었으면 다음 거래일로 미룬다
+            return 'sell', h['out']
+    elif h['out']:
+        h.update(flat())
+    else:
+        h['cut'] = False
+    f3 = [d['fill'] for d in days[max(0, t - 2):t + 1] if d['fill'] is not None]
+    known = x['fill'] is not None
+    turned = known and min(f3) <= EMPTY and x['neg'] and x['rise']
+    if h['at'] is not None:
+        why = None
+        if not x['core']:
+            why = 'sector'
+        elif x.get('below', x['above'] is False):
+            why = 'trend'
+        elif not x['open']:
+            why = 'closed'
+        if why:
+            if h['cut']:             # 절반도 아직 못 판 상태에서 모두 팔기로 바뀌었다
+                h.update(left=1.0, cut=False)
+            h['out'] = why
+            return 'sell', why
+        if h['cut']:
+            return 'trim', 'full'
+        if h['left'] == 1 and known and max(f3) >= FULL and x.get('fall', not x['rise']):
+            h.update(left=0.5, cut=True)
+            return 'trim', 'full'
+        return 'hold', 'nodata' if not known or x['above'] is None else 'half' if h['left'] < 1 else 'trend'
+    if not x['core']:
+        return 'wait', 'sector'
+    if not x.get('target', True):
+        return 'wait', 'outside'
+    if not known or x['above'] is None:
+        return 'wait', 'nodata'
+    if x['block']:
+        return 'wait', 'block'
+    if turned and x['above']:
+        return ('buy', 'turn') if x['open'] else ('ready', 'closed')
+    return 'wait', 'below' if turned else ('zero' if x['rise'] else 'falling') if x['fill'] <= EMPTY else 'full' if x['fill'] >= FULL else 'middle'
+
+
+def rotate(days, start=None):
+    """한도를 빼고 종목 하나만 따질 때. start=(번호, 산 날 번호 또는 None, 남은 비율)이면 그날 저녁의 상태를 이어받는다."""
+    h, res = flat(), None
+    for t in range(len(days)):
+        if start and t <= start[0]:
+            h.update(at=start[1], left=start[2])
+            continue
+        act, why = step(days, t, h)
+        res = {'act': act, 'why': why, 'at': h['at'], 'left': h['left']}
+        if act == 'buy':
+            h.update(at=t + 1, left=1.0)
+    return res
+
+
+def portfolio(plan, weights, first=0, held=None, reserve=0.0, on_day=None):
+    """규칙대로 굴린 한 계좌. 저녁에 신호를 보고 다음 거래일 종가에 체결한 것으로 본다 → {종목: (할 일, 이유, 보유 상태)}.
+
+    plan: [(종목, days, 날마다의 사는 순서 또는 None)]. 팔 것을 먼저 빼고, 한 종목에 비중/ROT_SLOTS씩 순서대로 사되 가진 금액과 합쳐 비중을 넘으면 사지 않는다('limit').
+    first: 이 날부터 따진다. held: 그 전날 저녁의 보유 상태. reserve: 자료가 없어 plan에 넣지 못한 보유 금액(%).
+    """
+    st = {c: dict((held or {}).get(c) or flat()) for c, _, _ in plan}
+    res = {}
+    for t in range(first, len(weights)):
+        res = {c: step(d, t, st[c]) for c, d, _ in plan}
+        used, z = reserve + sum(h['size'] * h['left'] for h in st.values() if h['at'] is not None and not h['out']), weights[t] / float(ROT_SLOTS)
+        for c in sorted((c for c, r in res.items() if r[0] == 'buy'), key=lambda c, o={c: o for c, _, o in plan}: o[c][t]):
+            if used + z > weights[t] + 1e-9:
+                res[c] = ('wait', 'limit')
+            else:
+                used += z
+                st[c] = {'at': t + 1, 'left': 1.0, 'size': z, 'out': None, 'cut': False}
+        if on_day:
+            on_day(t, res, st)
+    return {c: res[c] + (st[c],) for c in res}
+
+
+def flow_osc(P, x):
+    """(거래일 목록, 일별 순매수 비율, 오실레이터). 수급이 없거나 이력이 모자라면 None."""
+    if not x['flow']:
+        return None
+    first = min(x['flow'])
+    use = [d for d in P['flowDays'] if d >= first]
+    if len(use) < OSC_WINDOW + 20 or sum(1 for d in use if d not in x['flow']) > 5:
+        return None
+    f = [sum(x['flow'].get(d, (0.0, 0.0))) / x['shares'] * 100 for d in use]
+    return use, f, flow_oscillator(f)[2]
+
+
+def carried(x):
+    """거래가 없던 날은 앞 종가를 이어 쓴 일별 종가."""
+    out, last = [], None
+    for c in x['close']:
+        last = c or last
+        out.append(last)
+    return out
+
+
+def pick_targets(stocks, t):
+    """t번째 거래일 저녁 기준 타겟 기업: 상장 40거래일 이상, 20일 평균 거래대금 하한을 넘는 기업 가운데 시가총액 상위."""
+    v = []
+    for x in stocks:
+        last = next((c for c in reversed(x['close'][:t + 1]) if c), None)
+        value = mean([(c or 0) * q for c, q in zip(x['close'][max(0, t - 19):t + 1], x['vol'][max(0, t - 19):t + 1])]) / 1e8
+        if last and value >= TARGET_VALUE and sum(1 for c in x['close'][max(0, t - 59):t + 1] if c) >= 40:
+            v.append((-last * x['shares'], x['code']))
+    return [c for _, c in sorted(v)[:TARGETS]]
+
+
+def blocked_on(flags, day, undated=False):
+    """투자경고·위험이 그날 이미 지정돼 있었는가. 지정일을 모르면 undated를 따른다(과거에는 적용하지 않는다)."""
+    days = [re.sub(r'\D', '', str(w.get('date') or '')) for w in flags if w['level'] == 'block']
+    return any(int(d) <= day if len(d) == 8 else undated for d in days)
+
+
+def target_days(P, x, core, opened, pick, flags, act_day):
+    """종목 하나의 최근 ROT_HIST 거래일 판단 재료. core·opened·pick은 날마다의 핵심 섹터 여부, 주식 비중 > 0 여부, 타겟 여부. act_day는 신호를 따를 날."""
+    cal = P['cal']
+    e = cal.index(P['flowDate'])
+    held = carried(x)[:e + 1]
+    fo, fill, osc = flow_osc(P, x), {}, {}
+    if fo:
+        use, _, o = fo
+        for i in range(OSC_WINDOW - 1, len(use)):
+            fill[use[i]] = pct_rank(o[i - OSC_WINDOW + 1:i + 1], o[i])
+        osc = dict(zip(use, o))
+
+    def gap(i):      # 20일 평균선과의 거리(%)
+        w = held[i - 19:i + 1]
+        return (held[i] / mean(w) - 1) * 100 if len(w) == 20 and all(w) else None
+    days = []
+    for k in range(ROT_HIST):
+        i = e - ROT_HIST + 1 + k
+        d, p, g, on = cal[i], cal[i - 1], gap(i), bool(x['close'][i])
+        ok = d in fill and p in osc and all(c in x['flow'] for c in cal[i - 3:i + 1])      # 최근 수급이 빠졌으면 0으로 보지 않고 판단을 미룬다
+        days.append({'fill': fill[d] if ok else None, 'rise': ok and osc[d] > osc[p], 'fall': ok and osc[d] < osc[p], 'neg': ok and osc[d] < 0,
+                     'above': g > 0 if on and g is not None else None, 'below': on and g is not None and g < 0, 'traded': on, 'core': core[k], 'open': opened[k], 'target': pick[k],
+                     'block': blocked_on(flags, act_day if k == ROT_HIST - 1 else d, k == ROT_HIST - 1)})
+    return {'days': days, 'fo': fo, 'fill': fill, 'osc': osc, 'held': held, 'gap': gap(e)}
+
+
+def target_row(P, x, sec, q, pick, flags, act, why, h):
+    """타겟 기업 한 줄. q는 target_days의 결과, h는 보유 상태(at은 거래일 번호)."""
+    cal, fo, days = P['cal'], q['fo'], q['days']
+    e = cal.index(P['flowDate'])
+    own = h['at'] is not None and h['at'] <= e
+    buy = q['held'][h['at']] if own else None
+    s5 = flow_sums(x, P['flowDays'][-5:]) if fo else None
+    show, known = P['flowDays'][-SERIES_DAYS:], days[-1]['fill'] is not None
+    pct = dict(zip(fo[0], fo[1])) if fo else {}
+
+    def got(src, d, n):
+        return rnd(src.get(d), n) if d in x['flow'] else None
+    return {
+        'code': x['code'], 'name': x['name'], 'market': x['market'], 'sectorId': sec['id'], 'sector': sec['name'], 'pick': pick, **now_part(x),
+        'act': act, 'why': why, 'left': h['left'] if own else None, 'since': dash(cal[h['at']]) if own else None, 'sinceRet': rnd((q['held'][e] / buy - 1) * 100) if buy else None,
+        'fill': rnd(days[-1]['fill'], 0), 'fillPrev': rnd(days[-2]['fill'], 0), 'rise': days[-1]['rise'] if known else None, 'ma20Gap': rnd(q['gap'], 1),
+        'foreign5': rnd(s5[2], 1) if fo else None, 'inst5': rnd(s5[3], 1) if fo else None, 'flow5Pct': rnd((s5[0] + s5[1]) / x['shares'] * 100, 3) if fo else None,
+        'series': {'osc': [got(q['osc'], d, 4) for d in show], 'flowPct': [got(pct, d, 3) for d in show], 'price': [rnd(x['closeBy'].get(d), 1) for d in show], 'fill': [got(q['fill'], d, 0) for d in show]},
+        'flags': flags}
+
+
+def lost_row(P, code, v, act, why, flags):
+    """보유 중인데 업종 목록이나 시세에서 사라진 기업. 말없이 지우지 않고 아는 것만 적어 남긴다."""
+    none = [None] * len(P['flowDays'][-SERIES_DAYS:])
+    return dict({k: None for k in ('price', 'capEok', 'avgValueEok', 'ret1', 'ret5', 'ret20', 'ret60', 'sinceRet', 'fill', 'fillPrev', 'rise', 'ma20Gap', 'foreign5', 'inst5', 'flow5Pct')},
+                code=code, name=v['name'], market=v['market'], sectorId=v['sectorId'], sector=v['sector'], pick=False, act=act, why=why, left=v['left'], since=v['since'],
+                series={k: list(none) for k in ('osc', 'flowPct', 'price', 'fill')}, flags=flags)
+
+
+def now_part(x):
+    """장중에도 새로 바뀌는 값: 현재가와 기간 등락률."""
+    return {'price': rnd(x['last'], 1), 'capEok': rnd(x['cap'], 0), 'avgValueEok': rnd(x['avgValue'], 0), 'ret1': rnd(ret_n(x['close'], 1)), 'ret5': rnd(ret_n(x['close'], 5)), 'ret20': rnd(ret_n(x['close'], 20)), 'ret60': rnd(ret_n(x['close'], 60))}
+
+
+def carry_state(P, old):
+    """직전 결과에서 이어받을 상태 {t: 거래일 번호, cores, weight, held: {종목코드: 보유 상태}, raw}. 없거나 오래됐으면 None.
+
+    최근 35일만 다시 따지면 오래 들고 있던 기업이 팔기 신호 없이 사라질 수 있어, 전날 저녁의 상태에서 하루씩 이어 간다.
+    같은 날 다시 계산할 때는 그 결과가 쓴 바로 전 상태(base)를 쓴다.
+    """
+    cal, e = P['cal'], P['cal'].index(P['flowDate'])
+    try:
+        if old['rules'] != ROT_RULES:
+            return None
+        b = old['base'] if old['asOf'] == dash(cal[e]) else {'asOf': old['asOf'], 'cores': [c['id'] for c in old['cores']], 'weight': old['weight'], 'held': old['held']}
+        t = cal.index(int(b['asOf'].replace('-', '')))
+        if not e - ROT_HIST + 2 < t < e:
+            return None
+        held = {}
+        for k, v in b['held'].items():
+            day = int(v['since'].replace('-', '')) if v['since'] else cal[t + 1]      # since가 비어 있으면 그날 저녁에 사기로 한 것
+            held[k] = dict(v, at=next(i for i, d in enumerate(cal) if d >= day), left=float(v['left']), size=float(v['size']), cut=bool(v['cut']), since=dash(day))
+        return dict(t=t, cores=list(b['cores']), weight=int(b['weight']), held=held, raw=b)
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError, StopIteration):
+        return None
+
+
+def kept_rotation(ctx, P, old, by, warns, live):
+    """수급이 확정된 날 저녁에 정한 판단을 다음 수급이 확정될 때까지 그대로 쓴다(밤, 휴일, 개장 전, 장중). 시총·거래량·구성 변화로 신호가 흔들리지 않게 하려는 것이다.
+
+    현재가와 경고만 새로 바꾸고, 새로 경고가 붙은 기업의 사기 신호는 거둔다. 이어 쓸 수 없으면 None.
+    """
+    if max(P['cal'][-1], ymd(now_kst())) <= P['flowDate'] or not isinstance(old, dict) or old.get('asOf') != dash(P['flowDate']) or old.get('rules') != ROT_RULES or not isinstance(old.get('rows'), list):
+        return None
+    stocks = {x['code']: x for s in by.values() for x in s['stocks']}
+    prepare_stocks(ctx, P, [stocks[r['code']] for r in old['rows'] if r['code'] in stocks], 1, live, 2, 62, 63)
+    rows = []
+    for r in old['rows']:
+        r, x = dict(r, flags=list(warns.get(r['code'], []))), stocks.get(r['code'])
+        r.update(now_part(x) if x and x['last'] and not x['stale'] else {k: None for k in ('price', 'ret1', 'ret5', 'ret20', 'ret60')})
+        if r['act'] in ('buy', 'ready') and blocked_on(r['flags'], int(old['actOn'].replace('-', '')), True):
+            r['act'], r['why'] = 'wait', 'block'
+        rows.append(r)
+    stop = {r['code'] for r in rows if r['why'] == 'block'}
+    return dict(old, rows=rows, held={k: v for k, v in old['held'].items() if k not in stop}, check=ROT_CHECK)
+
+
+def rotation_view(ctx, P, rows1, by, warns, live, old=None):
+    """수급이 확정된 마지막 거래일 저녁 기준. 장중에도 판단이 바뀌지 않게 그날까지의 값만 쓴다."""
+    cal, calc, kc = P['cal'], P['calc'], P['bench']['KOSPI']['closes']
+    e = cal.index(P['flowDate'])
+    kept = kept_rotation(ctx, P, old, by, warns, live)
+    if kept:
+        return kept
+    if e - ROT_HIST + 1 < 120:
+        raise ScanError('코스피 이력이 {}거래일뿐이라 추세와 비중을 이어서 따질 수 없습니다'.format(e + 1))
+    span = range(max(120, P['lookback'], e - ROT_GAUGE + 1), e + 1)
+    so = {t: [sortino_mark(c['ret'][:t][-P['lookback']:], P['rf']) for c in calc] for t in span}
+    share = {t: sum(1 for x in so[t] if x >= PASS) / float(len(calc)) for t in span}
+    line = {t: [kc[t] / mean(kc[t - w + 1:t + 1]) - 1 for w in (20, 60, 120)] for t in span}
+    raw = [weight_raw(share[t], sum(1 for g in line[t] if g > 0)) for t in span]
+    base = carry_state(P, old)
+    w = weight_path(raw, base and (base['t'] - span[0], base['weight']))
+    weight = dict(zip(span, w))
+    win = range(e - ROT_HIST + 1, e + 1)
+    at = {c['id']: i for i, c in enumerate(calc)}
+    path = core_path([list(zip(P['ranks'][t + 1], so[t])) for t in win], base and (base['t'] - win[0], [at[c] for c in base['cores'] if c in at]))
+    name = {r['id']: r for r in rows1}
+    opened = [weight[t] > 0 for t in win]
+    now, dropped = path[-1], []
+    for k in range(ROT_HIST - 1, ROT_HIST - 6, -1):        # 최근 5거래일 안에 빠지고 아직 돌아오지 않은 섹터
+        for i in path[k - 1]:
+            if i not in path[k] and i not in now and i not in [x[0] for x in dropped]:
+                dropped.append((i, k))
+    act_day = cal[e + 1] if e + 1 < len(cal) else next_trade_day(cal[e])
+    first = base['t'] - win[0] + 1 if base else 0
+    was, plan = base['held'] if base else {}, []
+    for i in sorted({i for p in path[max(0, first - 1):] for i in p} | {at[v['sectorId']] for v in was.values() if v['sectorId'] in at}):      # 따질 날에 하루라도 핵심이었던 섹터에서, 하루라도 타겟이었거나 이미 들고 있는 기업
+        sec = by[calc[i]['id']]
+        ids = {x['code'] for x in sec['members']}
+        m = sec['members'] + [x for x in sec['stocks'] if x['code'] in was and x['code'] not in ids]
+        prepare_stocks(ctx, P, m[len(sec['members']):], 2, live, 2, 62, 63)
+        day = [pick_targets([x for x in sec['members'] if x['last'] and not x['stale'] and not x['halt']], t) if k >= first and i in path[k] else [] for k, t in enumerate(win)]
+        plan += [(i, x, day) for x in m if x['last'] and (x['code'] in was or any(x['code'] in v for v in day))]
+    prepare_stocks(ctx, P, [x for _, x, _ in plan], 2, live, 2, 62, 63)
+    made, seen = [], {x['code'] for _, x, _ in plan}
+    for i, x, day in plan:
+        flags = list(warns.get(x['code'], []))
+        q = target_days(P, x, [i in p for p in path], opened, [x['code'] in v for v in day], flags, act_day)
+        made.append((i, x, q, [(path[k].index(i), v.index(x['code'])) if x['code'] in v else None for k, v in enumerate(day)], flags))
+    lost = {c: v for c, v in was.items() if c not in seen and not v['out']}
+    done = portfolio([(x['code'], q['days'], o) for _, x, q, o, _ in made], [weight[t] for t in win], first, {c: {'at': v['at'] - win[0], 'left': v['left'], 'size': v['size'], 'out': v['out'], 'cut': v['cut']} for c, v in was.items()},
+                     sum(v['size'] * v['left'] for v in lost.values()))
+    rows, held = [], {}
+    for i, x, q, o, flags in made:
+        act, why, h = done[x['code']]
+        h = dict(h, at=None if h['at'] is None else h['at'] + win[0])
+        r = target_row(P, x, {'id': calc[i]['id'], 'name': name[calc[i]['id']]['name']}, q, o[-1] is not None, flags, act, why, h)
+        if h['at'] is not None:
+            held[x['code']] = {'since': r['since'], 'left': h['left'], 'size': h['size'], 'out': h['out'], 'cut': h['cut'], 'name': x['name'], 'market': x['market'], 'sectorId': r['sectorId'], 'sector': r['sector']}
+        if r['pick'] or act in ('hold', 'trim', 'sell'):
+            rows.append(r)
+    for c, v in lost.items():
+        act, why = ('sell', 'sector') if v['sectorId'] not in [calc[i]['id'] for i in now] else ('hold', 'nodata') if opened[-1] else ('sell', 'closed')
+        rows.append(lost_row(P, c, v, act, why, list(warns.get(c, []))))
+        held[c] = dict({k: v[k] for k in ('since', 'left', 'size', 'cut', 'name', 'market', 'sectorId', 'sector')}, out=why if act == 'sell' else None)
+    rows.sort(key=lambda r: -(r['capEok'] or 0))
+    order = sorted(range(len(calc)), key=lambda i: P['ranks'][e + 1][i])
+
+    def days_in(i):
+        return next((k for k, p in enumerate(reversed(path)) if i not in p), ROT_HIST)
+
+    def mark(x):
+        return None if math.isinf(x) else rnd(x)
+    return {
+        'base': base and base['raw'], 'asOf': dash(cal[e]), 'actOn': dash(act_day), 'held': held,
+        'weight': w[-1], 'weightPrev': w[-2], 'weightRaw': rnd(raw[-1], 0), 'weightDays': next((k for k, x in enumerate(reversed(w)) if x != w[-1]), len(w)),
+        'weightBefore': next((x for x in reversed(w) if x != w[-1]), None), 'perStock': rnd(w[-1] / float(ROT_SLOTS), 1),
+        'passed': sum(1 for x in so[e] if x >= PASS), 'total': len(calc), 'passPct': rnd(share[e] * 100, 1), 'trend': trend_name(share[e]),
+        'lines': [{'days': n, 'gap': rnd(g * 100, 2), 'above': g > 0} for n, g in zip((20, 60, 120), line[e])],
+        'hist': {'dates': [dash(cal[t]) for t in span][-60:], 'pass': [rnd(share[t] * 100, 1) for t in span][-60:], 'weight': w[-60:]},
+        'marks': [[calc[i]['id'], mark(so[e][i]), so[e][i] >= PASS] for i in sorted(range(len(calc)), key=lambda i: -so[e][i])],
+        'cores': [{'id': calc[i]['id'], 'rank': P['ranks'][e + 1][i], 'sortino': mark(so[e][i]), 'days': days_in(i)} for i in sorted(now, key=lambda i: P['ranks'][e + 1][i])],
+        'next': [calc[i]['id'] for i in order if i not in now and so[e][i] >= PASS and P['ranks'][e + 1][i] <= CORE_KEEP],
+        'dropped': [{'id': calc[i]['id'], 'date': dash(cal[win[k]]), 'rank': P['ranks'][win[k] + 1][i], 'sortino': mark(so[win[k]][i])} for i, k in dropped],
+        'rows': rows, 'check': ROT_CHECK,
+        'rules': ROT_RULES}
 
 
 # =====================================================================
@@ -2315,12 +2706,12 @@ def export_and_pick(ctx, P, secs, rows1, rows2, leaders, out_dir, early):
 def run_stages(ctx, P, live, out_dir, early):
     secs = load_industries(ctx)
 
-    def extra(name, fn, *a):      # 시장·테마 화면용 부가 계산. 실패해도 3단계 선별은 끝까지 간다
+    def extra(name, fn, *a, screen='시장·테마'):      # 시장·테마·로테이션 화면용 부가 계산. 실패해도 3단계 선별은 끝까지 간다
         try:
             return fn(*a)
         except Exception as ex:
             traceback.print_exc()
-            ctx.warn('{} 실패({}): 시장·테마 화면을 표시하지 못합니다'.format(name, type(ex).__name__))
+            ctx.warn('{} 실패({}): {} 화면을 표시하지 못합니다'.format(name, type(ex).__name__, screen))
             return None
     uni = extra('전 종목 시세 조회', load_universe, ctx, secs, P['cal'], live)
     ctx.progress(1, 19, 'KRX 경고·관리종목 확인')
@@ -2331,6 +2722,7 @@ def run_stages(ctx, P, live, out_dir, early):
         raise ScanError('주도업종을 정하지 못했습니다')
     ctx.progress(2, 47, '주도업종 {}개 확정, 구성종목 수급 분석'.format(len(leaders)))
     rows2, exc2 = stage2(ctx, P, leaders, by, warns, live)
+    rotation = extra('로테이션 계산', rotation_view, ctx, P, rows1, by, warns, live, (read_json(os.path.join(out_dir, 'dashboard_data.json')) or {}).get('rotation'), screen='로테이션')
 
     def market_part():
         full = repair_universe(ctx, uni, P['cal'], live)
@@ -2371,7 +2763,7 @@ def run_stages(ctx, P, live, out_dir, early):
                    'turn': sum(1 for r in rows2 if r['status'] == 'turn'), 'deep': sum(1 for r in rows2 if r['status'] == 'deep'),
                    'gradeA': sum(1 for r in rows2 if r.get('grade') == 'A'), 'gradeB': sum(1 for r in rows2 if r.get('grade') == 'B'), 'consensusCovered': cov},
         'rsDates': [dash(d) for d in cal[-61:]], 'oscDates': [dash(d) for d in P['flowDays'][-SERIES_DAYS:]], 'histDates': [dash(d) for d in cal[-HIST_DAYS - 1:]],
-        'market': market, 'sectors': rows1, 'excludedSectors': exc1, 'stocks': rows2, 'excludedStocks': exc2, 'picks': picks, 'alternates': alts,
+        'rotation': rotation, 'market': market, 'sectors': rows1, 'excludedSectors': exc1, 'stocks': rows2, 'excludedStocks': exc2, 'picks': picks, 'alternates': alts,
         'exports': sorted(items.values(), key=lambda v: (v['freq'] == '월간 통계', -(v['yoyPct'] if v['yoyPct'] is not None else -1e9))),
         'priceCheck': {'checked': x['checked'], 'mismatched': len(x['mismatch']), 'samples': x['mismatch'][:10]},
         'fetch': {'requests': req, 'failures': bad, 'byHost': ctx.stats, 'failedSamples': ctx.failed[:30]},
@@ -2391,10 +2783,10 @@ THEME_TOP = 8
 MIN_THEMES = 150      # 평소 260개 안팎
 
 
-def rebase(p):
+def rebase(p, d=2):
     """과거 시세를 첫 값=100으로 환산한다."""
     base = next((x for x in p if x), None)
-    return [rnd(x / base * 100, 2) if x and base else None for x in p]
+    return [rnd(x / base * 100, d) if x and base else None for x in p]
 
 
 def theme_top(mem, rets):
@@ -2426,14 +2818,16 @@ def public_copy(data):
         if debt is not None and not fin:
             t.append('부채비율 200% ' + ('이상' if debt >= 200 else '미만'))
         r['financials'] = {'year': fi.get('year'), 'ok': fi.get('ok'), 'text': '{} {}'.format(fi['year'], ', '.join(t)) if fi.get('year') and t else '재무 미확인'}
-        r['series']['price'] = rebase(r['series']['price'])
+        r['series']['price'] = rebase(r['series']['price'], 0)      # 1단위로 반올림해 과거 종가를 되살리지 못하게 한다
         for k in ('reports', 'summary'):
             r.pop(k, None)
         r['points'] = {k: None if v is None else int(round(v)) for k, v in r['points'].items()}
         r['score3'] = None if r['score3'] is None else int(round(r['score3']))
+    for r in (d.get('rotation') or {}).get('rows', []):
+        r['series']['price'] = rebase(r['series']['price'], 0)      # 1단위로 반올림해 과거 종가를 되살리지 못하게 한다
     m = d.get('market')
     if m:
-        col = {k: i for i, k in enumerate(m['universe']['cols'])}
+        col ={k: i for i, k in enumerate(m['universe']['cols'])}
         rows = m['universe']['rows']
         rk = [col['r{}'.format(n)] for n in m['periods']]
         for t in m['themes']:
@@ -3019,6 +3413,131 @@ def self_test():
                 self.assertEqual(market_headline(*a), w)
             self.assertEqual(market_headline(1, 300, 700, True), '코스피는 오르고 있지만 내린 종목이 더 많습니다')
             self.assertIn('부족', market_headline(None, 1, 1))
+
+        def test_rotation_weight(self):
+            self.assertEqual([round(weight_raw(*x), 6) for x in ((0.1, 0), (0.2, 3), (0.4, 0), (0.6, 3), (0.9, 1))], [0, 50, 25, 100, round(50 + 50 / 3.0, 6)])
+            self.assertEqual(weight_path([50, 51, 39]), [60, 60, 40])                # 정중앙은 올림, 12%p 넘게 벌어져야 바뀐다
+            self.assertEqual(weight_path([23.5, 9.3, 8.1, 6.9, 18.0, 23.5]), [20, 20, 20, 0, 20, 20])
+            self.assertEqual(weight_path([0, 100, 0]), [0, 100, 0])
+            self.assertEqual([trend_name(x) for x in (0.0, 0.39, 0.4, 0.59, 0.6)], ['하락', '하락', '중립', '중립', '상승'])
+
+        def test_rotation_sortino_mark(self):
+            self.assertEqual(sortino_mark([0.01] * 20, 3.0), float('inf'))
+            self.assertEqual(sortino_mark([0.01] * 5, 3.0), float('-inf'))           # 관측일 부족은 합격이 아니다
+            r = [0.01, -0.02, 0.03, -0.01] * 5
+            self.assertEqual(sortino_mark(r, 0.0), sortino(r, 0.0)['ratio'])
+
+        def test_rotation_core_path(self):
+            inf = float('inf')
+            a = [(1, 2.0), (2, 0.5), (3, 1.0), (4, inf), (5, 1.5), (6, 1.2), (7, 3.0), (8, 3.0), (9, 5.0)]
+            b = [(8, 0.0), (1, 1.0), (9, 2.0), (2, -0.1), (3, 1.5), (4, 1.2), (5, 3.0), (6, 3.0), (7, 5.0)]
+            p = core_path([a, b])
+            self.assertEqual(p[0], [0, 2, 3, 4])          # 2위는 소르티노 미달, 네 자리가 차면 멈춘다
+            self.assertEqual(p[1], [0, 4, 1, 5])          # 8위·소르티노 0은 유지, 9위와 음수는 탈락, 빈자리는 순위대로
+            self.assertEqual(core_path([[(9, 9.0), (1, 0.9)]]), [[]])
+
+        def test_rotation_rules(self):
+            def day(fill, rise, **k):
+                return dict({'fill': fill, 'rise': rise, 'neg': fill is not None and fill < 50, 'above': True, 'core': True, 'open': True, 'block': False}, **k)
+
+            def last(*d):
+                s = rotate(list(d))
+                return s['act'], s['why'], s['left']
+            empty, turn, up, full, fade = day(10, False), day(20, True), day(50, True), day(90, True), day(80, False)
+            self.assertEqual(last(empty), ('wait', 'falling', 0.0))
+            self.assertEqual(last(empty, turn)[:2], ('buy', 'turn'))
+            self.assertEqual(last(empty, turn, up), ('hold', 'trend', 1.0))
+            self.assertEqual(rotate([empty, turn, up])['at'], 2)                      # 신호 다음 거래일 종가에 산다
+            self.assertEqual(last(empty, turn, up, full, fade), ('trim', 'full', 0.5))
+            self.assertEqual(last(empty, turn, up, full, fade, fade), ('hold', 'half', 0.5))      # 절반은 한 번만 판다
+            self.assertEqual(last(empty, turn, up, dict(up, above=False))[:2], ('sell', 'trend'))
+            self.assertEqual(last(empty, turn, up, dict(up, core=False))[:2], ('sell', 'sector'))
+            self.assertEqual(last(empty, turn, dict(up, above=False), up)[:2], ('wait', 'middle'))      # 판 뒤에는 다시 신호를 기다린다
+            self.assertEqual(last(empty, dict(turn, open=False))[:2], ('ready', 'closed'))
+            self.assertEqual(last(empty, dict(turn, open=False), up)[:2], ('wait', 'middle'))           # 비중 0%에서는 산 것으로 치지 않는다
+            self.assertEqual(last(empty, turn, dict(up, open=False))[:2], ('sell', 'closed'))            # 비중이 0%가 되면 모두 판다
+            self.assertEqual(last(empty, dict(turn, block=True))[:2], ('wait', 'block'))
+            self.assertEqual(last(empty, dict(turn, above=False))[:2], ('wait', 'below'))
+            self.assertEqual(last(empty, dict(turn, neg=False))[:2], ('wait', 'zero'))
+            self.assertEqual(last(empty, day(None, False))[:2], ('wait', 'nodata'))                      # 수급이 없으면 판정을 미룬다
+            self.assertEqual(last(empty, turn, day(None, False))[:2], ('hold', 'nodata'))
+            self.assertEqual(last(empty, turn, day(None, False, above=False))[:2], ('sell', 'trend'))    # 가격 규칙은 수급이 없어도 지킨다
+            self.assertEqual(last(empty, dict(turn, target=False))[:2], ('wait', 'outside'))             # 그날 타겟이 아니면 사지 않는다
+            self.assertEqual(last(empty, turn, dict(up, target=False, block=True))[:2], ('hold', 'trend'))      # 산 뒤에는 타겟에서 밀려도 이어서 본다
+            self.assertEqual(last(day(5, False), day(5, False), day(5, False), day(40, True))[:2], ('buy', 'turn'))
+            self.assertEqual(last(day(5, False), day(40, True, neg=False), day(40, True, neg=False), day(40, True))[:2], ('wait', 'middle'))    # 3일이 지난 바닥은 쓰지 않는다
+
+        def test_rotation_carries_state(self):
+            up = {'fill': 50, 'rise': True, 'neg': True, 'above': True, 'core': True, 'open': True, 'block': False}
+            s = rotate([up, up, up], (1, -40, 0.5))
+            self.assertEqual((s['act'], s['why'], s['at'], s['left']), ('hold', 'half', -40, 0.5))      # 창보다 먼저 산 기업도 이어서 본다
+            self.assertEqual(rotate([up, up, dict(up, above=False)], (1, 2, 1.0))['act'], 'sell')
+            self.assertEqual(rotate([dict(up, fill=10), dict(up, fill=20), up], (1, None, 0.0))['at'], None)
+            self.assertEqual(weight_path([50, 50, 45, 20], (1, 40)), [60, 40, 40, 20])
+            self.assertEqual(core_path([[(1, 2.0), (2, 0.5)]] * 3, (1, [1])), [[0], [1], [1, 0]])
+            P = {'cal': list(range(20261001, 20261061)), 'flowDate': 20261060}
+            old = {'rules': ROT_RULES, 'asOf': dash(20261059), 'weight': 60, 'cores': [{'id': '7'}], 'rows': [], 'held': {'A': {'since': None, 'left': 1.0, 'size': 6.0, 'out': None, 'cut': False}, 'B': {'since': dash(20261040), 'left': 0.5, 'size': 4.0, 'out': None, 'cut': True}}}
+            b = carry_state(P, old)
+            self.assertEqual((b['t'], b['cores'], b['weight'], b['held']['A']['at'], b['held']['B']['at'], b['held']['B']['left']), (58, ['7'], 60, 59, 39, 0.5))
+            again = json.loads(json.dumps(dict(old, asOf=dash(20261060), base=b['raw'], rows=[])))
+            self.assertEqual(carry_state(P, again), b)                                                    # 같은 날 다시 계산해도 출발점이 같다
+            for bad in (None, {}, dict(old, rules=1), dict(old, asOf='2026-10-02'), dict(old, asOf=dash(20261060), base=None)):
+                self.assertIsNone(carry_state(P, bad))
+
+        def test_rotation_portfolio(self):
+            e, b, u = ({'fill': f, 'rise': r, 'neg': True, 'above': True, 'core': True, 'open': True, 'block': False} for f, r in ((10, False), (20, True), (50, True)))
+            order = [(0, 0)] * 3
+            p = [(str(i), [e, b, u], [(0, i)] * 3) for i in range(12)]
+            r = portfolio(p, [20, 20, 20])
+            self.assertEqual([r[str(i)][0] for i in range(12)], ['hold'] * 10 + ['wait'] * 2)      # 한 종목 2%씩 열 개면 비중 20%가 찬다
+            self.assertEqual(portfolio(p, [20, 20])['11'][:2], ('wait', 'limit'))
+            self.assertEqual(portfolio(p, [20, 20], reserve=17.0)['1'][:2], ('wait', 'limit'))
+            self.assertEqual(portfolio([('A', [e, b], order)], [60, 60])['A'][2], {'at': 2, 'left': 1.0, 'size': 6.0, 'out': None, 'cut': False})
+            halt = dict(u, traded=False, above=None, fill=None)
+            self.assertEqual(portfolio([('A', [e, b, halt], order)], [60] * 3)['A'][2]['at'], None)                                       # 거래가 없던 날에는 사지 못한다
+            out = dict(u, above=False)
+            r = portfolio([('A', [e, b, u, out, halt], order + order)], [60] * 5)['A']
+            self.assertEqual((r[0], r[1], r[2]['at']), ('sell', 'trend', 2))                                                                # 팔지 못했으면 팔기가 이어진다
+            self.assertEqual(portfolio([('A', [e, b, u, out, halt, u], order + order)], [60] * 6)['A'][2]['at'], None)
+            top, fade = dict(u, fill=90), dict(u, fill=80, rise=False)
+            go = lambda *v: portfolio([('A', [e, b, u, top, fade] + list(v), [(0, 0)] * 9)], [60] * (5 + len(v)))['A']
+            self.assertEqual([go(*v)[:2] for v in ((), (halt,), (halt, u), (u,))], [('trim', 'full')] * 2 + [('hold', 'half')] * 2)       # 절반도 거래가 없으면 미룬다
+            r = go(dict(halt, open=False))
+            self.assertEqual((r[0], r[1], r[2]['left']), ('sell', 'closed', 1.0))
+            same = dict(u, above=False, below=False)
+            self.assertEqual(portfolio([('A', [e, b, u, same], order + order)], [60] * 4)['A'][0], 'hold')                                  # 20일선과 꼭 같으면 팔지 않는다
+            flat_top = dict(u, fill=90, rise=False, fall=False)
+            self.assertEqual(portfolio([('A', [e, b, u, flat_top], order + order)], [60] * 4)['A'][0], 'hold')                              # 내리지 않았으면 꺾인 것이 아니다
+
+        def test_rotation_targets(self):
+            def st(code, px, n, q=1e6):
+                return {'code': code, 'shares': 1e6, 'close': [None] * (80 - n) + [px] * n, 'vol': [q] * 80}
+            v = [st('A', 10000.0, 80), st('B', 30000.0, 80), st('C', 90000.0, 39), st('D', 50000.0, 80, 900.0)]
+            self.assertEqual(pick_targets(v, 79), ['B', 'A'])          # C는 상장 40일 미만, D는 거래대금 부족
+            v[1]['close'][79] = 5000.0
+            self.assertEqual((pick_targets(v, 78), pick_targets(v, 79)), (['B', 'A'], ['A', 'B']))      # 그날까지의 값만 쓴다
+            w = [{'level': 'block', 'label': '투자경고', 'date': '2026-12-29'}]
+            self.assertEqual([blocked_on(w, d) for d in (20261228, 20261229)], [False, True])
+            self.assertEqual([blocked_on([dict(w[0], date='')], 20261229, u) for u in (False, True)], [False, True])
+
+        def test_rotation_kept_until_new_flows(self):
+            x = {'code': 'A', 'close': [100.0] * 60 + [110.0], 'vol': [1.0] * 61, 'last': 110.0, 'stale': False, 'cap': 1.0, 'avgValue': 1.0, 'flow': {1: (0, 0)}, 'flowPages': 1, 'flowFail': False}
+            P = {'cal': list(range(20261001, 20261062)), 'flowDate': 20261060, 'flowDays': []}
+            old = {'asOf': dash(20261060), 'actOn': dash(20261061), 'held': {'A': {}}, 'rules': json.loads(json.dumps(ROT_RULES)), 'weight': 40, 'rows': [{'code': 'A', 'act': 'buy', 'why': 'turn', 'price': 100.0, 'fill': 20, 'flags': []}]}
+
+            class C:
+                def pmap(self, fn, items, *a):
+                    return [fn(i) for i in items]
+            go = lambda o, warns={}, p=P: kept_rotation(C(), p, o, {'s': {'stocks': [x]}}, warns, True)
+            k = go(old)
+            self.assertEqual((k['weight'], k['rows'][0]['act'], k['rows'][0]['price'], k['rows'][0]['ret1'], k['rows'][0]['fill']), (40, 'buy', 110.0, 10.0, 20))
+            self.assertEqual(go(old, {'A': [{'level': 'block', 'label': '투자경고'}]})['rows'][0]['why'], 'block')
+            self.assertEqual((go(old)['held'], go(old, {'A': [{'level': 'block', 'label': '투자경고'}]})['held']), ({'A': {}}, {}))
+            self.assertIsNotNone(go(old, p=dict(P, cal=P['cal'][:-1])))      # 개장 전과 휴일에도 저녁 판단을 그대로 둔다
+            self.assertEqual(old['rows'][0]['price'], 100.0)
+            self.assertIsNone(go(old, p=dict(P, flowDate=20261061)))      # 오늘 수급이 확정되면 새로 계산한다
+            self.assertIsNone(go(dict(old, rules={})))
+            self.assertIsNone(go(None))
 
         def test_rank_order(self):
             self.assertEqual(rank_order([0.5, None, 2.0, -1.0]), [2, 4, 1, 3])
