@@ -2026,12 +2026,12 @@ def load_ohlc(ctx, x, cal, end):
     """[(날짜, 시가, 고가, 저가, 종가, 거래량)] 수급 확정일(end)까지. 거래정지일(거래량 0)도 증권사 차트처럼 평균에 넣는다.
 
     값이 하나라도 빠진 날은 네이버 일봉으로 채우고, 이미 쓰고 있는 종가(closeBy)와 크게 다르면 네이버만 쓴다. 채운 봉도 그 종가와 크게 다르면 버린다.
-    그래도 없는 날은 비워 둔다. 기준일 종가가 closeBy와 다르면 표와 차트가 어긋나므로 기준일도 비운다.
+    그래도 없는 날은 비워 둔다. 기준일 종가가 표에 싣는 값(소수 첫째 자리)과 다르면 기준일도 비운다.
     """
     by = x['closeBy']
 
-    def far(d, c, gap=PRICE_GAP):
-        return d in by and abs(c / by[d] - 1) > gap
+    def far(d, c):
+        return d in by and abs(c / by[d] - 1) > PRICE_GAP
     y = {}
     try:
         r = (ctx.fetch_json(yahoo_url(x, cal), label='야후 일봉(이평선) ' + x['name']) or {})['chart']['result'][0]
@@ -2054,7 +2054,7 @@ def load_ohlc(ctx, x, cal, end):
                 o, h, l = o or c, h or c, l or c      # 거래정지일은 시가·고가·저가가 0으로 온다
                 n[int(g[0])] = (o, max(o, h, l, c), min(o, h, l, c), c, v)
         y = n if off else {**n, **y}
-    return [(d,) + y[d] for d in sorted(y) if d != end or not far(d, y[d][3], 0.001)]
+    return [(d,) + y[d] for d in sorted(y) if d != end or d not in by or rnd(y[d][3], 1) == rnd(by[d], 1)]
 
 
 def moving_avg(c, n):
@@ -2104,7 +2104,7 @@ def company_row(P, x, sid, sector, flags):
         held.append(rnd(run, 3))
     return {
         'code': x['code'], 'name': x['name'], 'market': x['market'], 'sectorId': sid, 'sector': sector, 'price': rnd(x['last'], 1), 'capEok': rnd(x['cap'], 0), **{'ret{}'.format(n): rnd(ret_n(x['close'], n)) for n in (1, 5, 20, 60)},
-        'fill': rnd(fill.get(now), 0), 'up': osc[now] > osc[prev] if now in osc and prev in osc else None,
+        'fill': rnd(fill.get(now), 0), 'up': osc[now] > osc[prev] if now in osc and prev in osc and osc[now] != osc[prev] else None,
         'flow5Pct': rnd((s5[0] + s5[1]) / x['shares'] * 100, 3) if s5 else None, 'inst20Pct': rnd(s20[1] / x['shares'] * 100, 3) if s20 else None,
         'series': {'osc': [rnd(osc.get(d), 4) for d in show], 'inst': held}, 'chart': x.get('chart'), 'flags': flags}
 
@@ -2146,7 +2146,7 @@ def rotation_view(ctx, P, rows1, by, warns, live, old=None):
         x['chart'] = s
     bad = [x['name'] for x in stocks if not x['chart']]
     if bad:
-        ctx.warn('{}종목은 시가·고가·저가를 받지 못해 이동평균선을 그리지 않았습니다({})'.format(len(bad), ', '.join(bad[:5])))
+        ctx.warn('{}종목은 기준일 일봉을 확인할 수 없어 이동평균선을 그리지 않았습니다({})'.format(len(bad), ', '.join(bad[:5])))
     return {'asOf': dash(cal[e]), 'mood': mood, 'sectors': secs, 'passed': sum(s['pass'] for s in secs), 'total': len(secs), 'lineDates': [dash(d) for d in days[-LINE_LOOK:]],
             'rows': [company_row(P, x, i, name[i], list(warns.get(x['code'], []))) for i, x in picked], 'check': ROT_CHECK, 'rules': ROT_RULES}
 
@@ -2700,7 +2700,7 @@ def run_stages(ctx, P, live, out_dir, early):
     return data
 
 
-THEME_OPEN = 10      # 이보다 작은 테마는 공개판에 종목 수도 싣지 않는다
+THEME_OPEN = 10      # 이보다 작은 테마는 종목 수도, 기업이 이보다 적은 업종은 이름도 공개판에 싣지 않는다
 MIN_THEMES = 150      # 평소 260개 안팎
 
 
@@ -2710,17 +2710,10 @@ def rebase(p, d=2):
     return [rnd(x / base * 100, d) if x and base else None for x in p]
 
 
-def theme_order(v, d):
-    """[(업종 순번, 등락률, 코스피를 뺀 값)]을 많이 오른 순서의 [[업종 순번, 방향, 코스피를 뺀 방향]]으로 바꾼다. 방향은 1, 0, -1이다."""
-    def way(x):
-        return (rnd(x, d) > 0) - (rnd(x, d) < 0)
-    return [[k, way(a), way(b)] for k, a, b in sorted(v, key=lambda x: -x[1])]
-
-
 def public_copy(data):
     """공개 사이트용 사본. 계산 결과(수익률·순위·점수·방향)와 종가만 남기고 제3자 원자료는 뺀다.
 
-    빼는 것: FnGuide 추정치·상향률·목표주가·투자의견·증권사 이름, 증권사 리포트 제목, 재무 금액, 종목·지수의 과거 시세(60일 전=100으로 환산), 테마 구성종목과 업종별 집계(종목이 많은 업종의 오른 순서와 방향만).
+    빼는 것: FnGuide 추정치·상향률·목표주가·투자의견·증권사 이름, 증권사 리포트 제목, 재무 금액, 종목·지수의 과거 시세(60일 전=100으로 환산), 테마 구성종목과 업종별 집계(종목이 많은 업종의 이름만).
     """
     d = json.loads(dump_json(data))
     d['public'] = True
@@ -2746,14 +2739,12 @@ def public_copy(data):
         col ={k: i for i, k in enumerate(m['universe']['cols'])}
         rows = m['universe']['rows']
         rk = [col['r{}'.format(n)] for n in m['periods']]
-        kr = [d['benchmark']['KOSPI']['ret{}'.format(n)] or 0.0 for n in m['periods']]
+        pool = [x[col['ind']] for x in rows]
         for t in m['themes']:
-            mem, ic = t.pop('m'), [x for x in t.pop('ic', []) if x[1] > 1]
-            avg = {k: [mean(v) if v else None for v in ([rows[i][c] for i in mem if rows[i][col['ind']] == k and rows[i][c] is not None] for c in rk)] for k, *_ in ic}
+            mem, ic = t.pop('m'), t.pop('ic', [])
             big = len(mem) >= THEME_OPEN
-            t.update(n=len(mem) if big else None, up=t.get('up') if big else [None] * len(rk), r=[rnd(x, 1) for x in t.get('r', [])], ind=sorted(avg), o={
-                'p': [theme_order([(k, v[i], v[i] - kr[i]) for k, v in avg.items() if v[i] is not None], 1) for i in range(len(rk))],
-                'c': [theme_order([(k, a[i], b[i]) for k, _, a, b in ic if a[i] is not None], 2) for i in range(len(m.get('conditions', [])))]})
+            # 종목이 많은 업종 셋의 이름만 둔다. 후보가 적은 업종은 이름만으로도 소속이 좁혀지므로 뺀다
+            t.update(n=len(mem) if big else None, up=t.get('up') if big else [None] * len(rk), r=[rnd(x, 1) for x in t.get('r', [])], ind=sorted(k for k, n, *_ in ic if n > 1 and pool.count(k) >= THEME_OPEN))
         m['index'] = {k: rebase(v, 1) for k, v in (m.get('index') or {}).items()}
     d['fetch'] = {k: d['fetch'][k] for k in ('requests', 'failures')}
     d['priceCheck'].pop('samples', None)
@@ -3435,7 +3426,7 @@ def self_test():
             q['low'][2] = None
             self.assertNotIn(20261203, [v[0] for v in load_ohlc(C(), x, cal, 20261209)])                               # 채울 봉의 종가가 이미 쓰는 종가와 크게 다르다
             q['low'][2], q['low'][8] = 9.0, None
-            for c, n in ((11.5, 8), (11.0, 9)):                                                                        # 기준일 종가는 표와 같아야 한다
+            for c, n in ((11.5, 8), (11.1, 8), (11.0, 9)):                                                                        # 기준일 종가는 표와 같아야 한다
                 C.text = '[["20261209", 11, 12, 9, {}, 7, 1.0]]'.format(c)
                 self.assertEqual(len(load_ohlc(C(), x, cal, 20261209)), n)
 
@@ -3450,6 +3441,7 @@ def self_test():
             P = {'flowDays': days}
             a = company_row(P, x, '1', '가', [])
             self.assertEqual((a['inst20Pct'], a['fill'] is None, a['series']['inst'][-1]), (0.1, False, 0.3))
+            self.assertIsNone(company_row(P, dict(x, flow={d: (0.0, 0.0) for d in days}), '1', '가', [])['up'])      # 그대로면 방향을 적지 않는다
             del x['flow'][110]                          # 최근 20일 안에 하루가 빠졌다
             b = company_row(P, x, '1', '가', [])
             self.assertEqual((b['inst20Pct'], b['flow5Pct'] == a['flow5Pct'], b['fill'], b['series']['osc'][-1]), (None, True, None, None))      # 빠진 날을 0으로 보고 채움을 내지 않는다
@@ -3774,12 +3766,12 @@ def self_test():
 
         def test_public_copy_hides_third_party_data(self):
             cols = UNI_COLS
-            uni = [['00000{}'.format(i), 'n{}'.format(i), i % 2, 0, 100, 10, i, i, i, i, -1, 50, 1, None, None] for i in range(12)]
+            uni = [['00000{}'.format(i), 'n{}'.format(i), i // 10, 0, 100, 10, i, i, i, i, -1, 50, 1, None, None] for i in range(12)]
             r = {'code': 'x', 'sector': '기계', 'consensus': {'covered': True, 'status': 'up', 'primaryYear': 2027, 'asOf': '2026-12-30', 'sourceUrl': 'https://x', 'reason': None, 'fy': [{'op': 98765}], 'target': {'now': 43210},
                  'opinion': 4.0, 'analysts': 7, 'brokers': [{'broker': '비밀증권'}], 'targetUps30d': 1, 'targetDowns30d': 0}, 'financials': {'year': '2025-12', 'op': 55555.0, 'ni': 1.0, 'debtRatio': 61.7, 'reserveRatio': 900.0, 'ok': True, 'text': '부채비율 62%'},
                  'series': {'price': [None, 200.0, 220.0], 'osc': [1, 2, 3]}, 'reports': [{'title': '리포트제목'}], 'summary': [{'text': '요약'}], 'points': {'consensus': 12.3, 'turn': None}, 'score3': 44.6}
-            d = {'stocks': [r], 'market': {'universe': {'cols': cols, 'rows': uni}, 'periods': [1, 5, 20, 60], 'conditions': [0], 'themes': [{'id': '1', 'name': 't', 'r': [5.51, 5.58], 'up': [90], 'm': list(range(12)), 'ic': [[0, 6, [-0.2], [0.3]], [1, 6, [0.004], [0.5]], [2, 1, [9.9], [9.9]]]},
-                 {'id': '2', 'name': 's', 'r': [1.0], 'up': [33], 'm': [0, 1, 2], 'ic': [[0, 2, [1.0], [1.0]]]}], 'index': {'KOSPI': [4000.0, 4100.0]}}, 'benchmark': {'KOSPI': {'ret1': 5.5, 'ret5': 0.0, 'ret20': 0.0, 'ret60': None}},
+            d = {'stocks': [r], 'market': {'universe': {'cols': cols, 'rows': uni}, 'periods': [1, 5, 20, 60], 'themes': [{'id': '1', 'name': 't', 'r': [5.51, 5.58], 'up': [90], 'm': list(range(12)), 'ic': [[0, 9, [-0.2], [0.3]], [1, 2, [0.1], [0.5]], [2, 1, [9.9], [9.9]]]},
+                 {'id': '2', 'name': 's', 'r': [1.0], 'up': [33], 'm': [0, 1, 2], 'ic': [[0, 2, [1.0], [1.0]]]}], 'index': {'KOSPI': [4000.0, 4100.0]}},
                  'fetch': {'requests': 1, 'failures': 0, 'byHost': {'h': 1}, 'failedSamples': ['z']}, 'priceCheck': {'checked': 1, 'samples': []}, 'sources': []}
             o = public_copy(d)
             t = dump_json(o)
@@ -3789,7 +3781,7 @@ def self_test():
             self.assertEqual((x['consensus']['status'], x['series']['price'], x['score3'], x['points']), ('up', [None, 100.0, 110.0], 45, {'consensus': 12, 'turn': None}))
             self.assertEqual(x['financials']['text'], '2025-12 영업·순이익 흑자, 부채비율 200% 미만')
             th = o['market']['themes'][0]
-            self.assertEqual(th, {'id': '1', 'name': 't', 'n': 12, 'up': [90], 'r': [5.5, 5.6], 'ind': [0, 1], 'o': {'p': [[[1, 1, 1], [0, 1, -1]]] + [[[1, 1, 1], [0, 1, 1]]] * 3, 'c': [[[1, 0, 1], [0, -1, 1]]]}})
+            self.assertEqual(th, {'id': '1', 'name': 't', 'n': 12, 'up': [90], 'r': [5.5, 5.6], 'ind': [0]})      # 기업이 두 곳뿐인 업종은 이름도 싣지 않는다
             self.assertEqual([o['market']['themes'][1][k] for k in ('n', 'up', 'ind')], [None, [None] * 4, [0]])      # 작은 테마는 종목 수도 싣지 않는다
             self.assertEqual(o['market']['index'], {'KOSPI': [100.0, 102.5]})
             self.assertIn('m', d['market']['themes'][0])      # 원본은 그대로 둔다
