@@ -1858,11 +1858,12 @@ def stage2(ctx, P, leaders, by, warns, live):
 # =====================================================================
 # 로테이션: 시황 자료 → 추세가 있는 섹터 → 기업의 수급과 이동평균선. 자료만 내고 고르는 것은 사람이다
 # =====================================================================
-# 과거 시험(2027-01-01, 두 사람이 따로 계산해 일치). year는 연 수익률 %, gross는 비용을 빼기 전, fall은 최대 낙폭 %, next5는 지지한 날 종가부터 5거래일 동안 같은 날 대표 기업 평균과의 차이 %p.
+# 과거 시험(2027-01-01, 따로 짠 두 코드로 계산해 일치). high는 2018~2025년 월말 추세 섹터의 신고가 기업과 추세 섹터 대표 기업 전체(All)에서 이후 열두 번의 월말 안에 2배가 된 비율과 1년 뒤 30% 이상 빠진 비율 %, year는 연 수익률 %, gross는 비용을 빼기 전, fall은 최대 낙폭 %, next5는 지지한 날 종가부터 5거래일 동안 같은 날 대표 기업 평균과의 차이 %p.
 ROT_CHECK = {
     'stay': {'from': '2022-06-27', 'to': '2026-12-30', 'year': -3.6, 'gross': 10.4, 'fall': -47.0, 'kospiYear': 19.2, 'kospiFall': -48.5},
-    'lines': {'from': '2017-02-28', 'to': '2026-12-30', 'next5': -0.1}}
-ROT_RULES = {'ver': 8, 'pass': PASS, 'targets': TARGETS, 'valueEok': TARGET_VALUE, 'lineDays': list(LINE_DAYS), 'look': LINE_LOOK, 'sectorLines': list(SECTOR_LINES), 'maxDays': PASS_DAYS}
+    'lines': {'from': '2017-02-28', 'to': '2026-12-30', 'next5': -0.1},
+    'high': {'from': '2018-01', 'to': '2025-12', 'double': 15.1, 'doubleAll': 12.6, 'halfDown': 26.1, 'halfDownAll': 24.8, 'beat': [6, 25]}}
+ROT_RULES = {'ver': 9, 'pass': PASS, 'targets': TARGETS, 'valueEok': TARGET_VALUE, 'lineDays': list(LINE_DAYS), 'look': LINE_LOOK, 'sectorLines': list(SECTOR_LINES), 'maxDays': PASS_DAYS}
 TUBE = 'https://www.youtube.com/@Taerins_Dad'
 TUBE_PUBLIC = 'https://www.youtube.com/playlist?list=UULFxK-Xc4gLgfweW17kmzKN1g&hl=ko'      # 유튜브가 이 채널의 공개 영상만 모아 주는 목록. 회원 전용 영상은 들어 있지 않다
 
@@ -2001,6 +2002,26 @@ def sector_trend(P, c):
                    'ret20': rnd((c['idx'][e] / c['idx'][e - 20] - 1) * 100), 'over': [int(over_line(c['idx'], e, n)) for n in SECTOR_LINES]}
 
 
+def month_ends(cal):
+    """달마다 마지막 거래일 [(연월, 번호)]. 달력에 통째로 빠진 달이 있으면 그 뒤로 이어진 달만 쓴다."""
+    last = {d // 100: i for i, d in enumerate(cal)}
+    out = []
+    for m in sorted(last):
+        if out and m // 100 * 12 + m % 100 - out[-1][0] // 100 * 12 - out[-1][0] % 100 != 1:
+            out = []
+        out.append((m, last[m]))
+    return out
+
+
+def sector_months(P, n=6, top=5):
+    """최근 n달 동안 달마다 많이 오른 섹터 [[연-월, [[섹터, 등락률 %], …]], …], 최근 달 먼저. 진행 중인 달은 수급 확정일까지."""
+    m, out = month_ends(P['cal'][:P['cal'].index(P['flowDate']) + 1]), []
+    for (_, a), (b, z) in list(zip(m, m[1:]))[-n:]:
+        v = sorted(((c['idx'][z] / c['idx'][a] - 1, c['id']) for c in P['calc']), key=lambda x: (-x[0], x[1]))[:top]
+        out.append(['{}-{:02d}'.format(b // 100, b % 100), [[i, rnd(r * 100, 1)] for r, i in v]])
+    return out[::-1]
+
+
 def pick_targets(stocks, t):
     """t번째 거래일 저녁 기준 대표 기업: 상장 40거래일 이상, 20일 평균 거래대금 하한을 넘는 기업 가운데 시가총액 상위."""
     v = []
@@ -2088,6 +2109,13 @@ def line_part(bars, days):
     return {'lines': lines, 'c': col(4, v), 'o': col(1, show), 'h': col(2, show), 'l': col(3, show), 'v': [b and int(round(b[5] / top * 100)) for b in show]}
 
 
+def month_high(cal, close):
+    """마지막 종가가 최근 12개월의 월말 종가 가운데 가장 높은가. 진행 중인 달은 마지막 날 종가를 쓴다. 이어진 열두 달의 월말 종가 가운데 하나라도 없으면 None."""
+    end = month_ends(cal)[-12:]
+    v = [close[i] for _, i in end]
+    return v[-1] >= max(v) if len(v) == 12 and all(v) else None
+
+
 def company_row(P, x, sid, sector, flags):
     """기업 한 줄: 현재가, 수급이 비었나 찼나, 기관 누적 순매수, 그림 자료."""
     fo, fill, osc, f = flow_osc(P, x), {}, {}, x['flow'] or {}
@@ -2106,7 +2134,7 @@ def company_row(P, x, sid, sector, flags):
         'code': x['code'], 'name': x['name'], 'market': x['market'], 'sectorId': sid, 'sector': sector, 'price': rnd(x['last'], 1), 'capEok': rnd(x['cap'], 0), **{'ret{}'.format(n): rnd(ret_n(x['close'], n)) for n in (1, 5, 20, 60)},
         'fill': rnd(fill.get(now), 0), 'up': osc[now] > osc[prev] if now in osc and prev in osc and osc[now] != osc[prev] else None,
         'flow5Pct': rnd((s5[0] + s5[1]) / x['shares'] * 100, 3) if s5 else None, 'inst20Pct': rnd(s20[1] / x['shares'] * 100, 3) if s20 else None,
-        'series': {'osc': [rnd(osc.get(d), 4) for d in show], 'inst': held}, 'chart': x.get('chart'), 'flags': flags}
+        'series': {'osc': [rnd(osc.get(d), 4) for d in show], 'inst': held}, 'high12': x.get('high12'), 'chart': x.get('chart'), 'flags': flags}
 
 
 def rotation_view(ctx, P, rows1, by, warns, live, old=None):
@@ -2143,11 +2171,11 @@ def rotation_view(ctx, P, rows1, by, warns, live, old=None):
         except (ValueError, IndexError, ZeroDivisionError):
             return None
     for x, s in zip(stocks, ctx.pmap(one, stocks, 8)):
-        x['chart'] = s
+        x['chart'], x['high12'] = s, month_high(cal[:e + 1], x['close'][:e + 1])
     bad = [x['name'] for x in stocks if not x['chart']]
     if bad:
         ctx.warn('{}종목은 기준일 일봉을 확인할 수 없어 이동평균선을 그리지 않았습니다({})'.format(len(bad), ', '.join(bad[:5])))
-    return {'asOf': dash(cal[e]), 'mood': mood, 'sectors': secs, 'passed': sum(s['pass'] for s in secs), 'total': len(secs), 'lineDates': [dash(d) for d in days[-LINE_LOOK:]],
+    return {'asOf': dash(cal[e]), 'mood': mood, 'sectors': secs, 'passed': sum(s['pass'] for s in secs), 'total': len(secs), 'months': sector_months(P), 'lineDates': [dash(d) for d in days[-LINE_LOOK:]],
             'rows': [company_row(P, x, i, name[i], list(warns.get(x['code'], []))) for i, x in picked], 'check': ROT_CHECK, 'rules': ROT_RULES}
 
 
@@ -3351,6 +3379,14 @@ def self_test():
             e = go([0.01] * (n - 1))                                  # 내린 날이 없으면 비율을 낼 수 없지만 추세는 있다
             self.assertEqual((e['pass'], e['sortino']), (True, None))
 
+        def test_rotation_sector_months(self):
+            cal = [20261000 + 15, 20261030, 20261110, 20261127, 20261204, 20261230, 20270104]
+            P = {'cal': cal, 'flowDate': 20261230, 'calc': [{'id': 'a', 'idx': [1.0, 1.0, 5.0, 1.1, 1.1, 1.1, 9.0]}, {'id': 'b', 'idx': [1.0, 2.0, 2.0, 2.0, 2.0, 3.0, 3.0]}]}
+            self.assertEqual(sector_months(P), [['2026-12', [['b', 50.0], ['a', 0.0]]], ['2026-11', [['a', 10.0], ['b', 0.0]]]])      # 월말끼리만 견주고, 수급 확정일 뒤는 보지 않는다
+            self.assertEqual(sector_months(P, 1, 1), [['2026-12', [['b', 50.0]]]])
+            P['cal'] = [20260915, 20260930] + cal[2:]                      # 10월이 통째로 없으면 두 달 수익을 11월 것으로 싣지 않는다
+            self.assertEqual([m for m, _ in sector_months(P)], ['2026-12'])
+
         def test_rotation_targets(self):
             def st(code, px, n, q=1e6):
                 return {'code': code, 'shares': 1e6, 'close': [None] * (80 - n) + [px] * n, 'vol': [q] * 80}
@@ -3395,6 +3431,23 @@ def self_test():
             self.assertTrue(len(set(p['c'])) < len(set(s['c'])))
             self.assertEqual(s['c'][-1], 299.0)
             self.assertIsNone(public_chart(None))
+
+        def test_rotation_month_high(self):
+            cal = [20260000 + 100 * m + d for m in range(1, 13) for d in (5, 20, 28)]
+            c = [100.0 + i for i in range(36)]
+            self.assertTrue(month_high(cal, c))
+            c[30] = 999.0                                                  # 월말이 아닌 날의 고점은 보지 않는다
+            self.assertTrue(month_high(cal, c))
+            c[32] = 136.0
+            self.assertFalse(month_high(cal, c))
+            c[35] = 136.0                                                  # 같으면 신고가로 친다
+            self.assertTrue(month_high(cal, c))
+            for i in (35, 32, 2):                                          # 기준일이나 월말 종가가 하나라도 없으면 앞날 값으로 대신하지 않는다
+                self.assertIsNone(month_high(cal, [None if j == i else x for j, x in enumerate(c)]))
+            self.assertIsNone(month_high([20250928] + cal[:3] + cal[6:], [1.0] + c[:3] + c[6:]))      # 달력에 한 달이 통째로 빠졌다
+            self.assertIsNone(month_high(cal, [None] * 3 + c[3:]))         # 상장한 지 열두 달이 안 됐다
+            self.assertIsNone(month_high(cal[3:], c[3:]))
+            self.assertTrue(month_high([20251230] + cal, [9999.0] + [100.0 + i for i in range(36)]))      # 열두 달보다 오래된 고점은 보지 않는다
 
         def test_rotation_ohlc(self):
             cal = list(range(20261201, 20261211))
