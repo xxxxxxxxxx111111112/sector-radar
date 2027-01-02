@@ -5,6 +5,15 @@
 !/.gitignore
 !/README.md
 !/build_site.py
+!/calendar_official.py
+!/check_links.py
+!/dart_disclosures.py
 !/dashboard.html
+!/leak_check.py
+!/leak_v7.py
+!/links.json
 !/osc_check.json
 !/sector_muse.py
+!/snapshot_archive.py
+!/taiwan_monthly.py
+!/v7_engine_helpers.py

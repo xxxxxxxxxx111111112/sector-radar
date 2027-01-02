@@ -1,0 +1,156 @@
+{
+ "v": 1,
+ "checked": "2027-01-02",
+ "groups": {
+  "반도체·전자": [
+   {"t": "ASE 월매출", "u": "https://ir.aseglobal.com/html/ir_revenues.php", "see": "대만 후공정 업체의 월별 매출 흐름", "tag": ["영문"]},
+   {"t": "DRAMeXchange", "u": "https://www.dramexchange.com/", "see": "D램·낸드 현물 가격 방향", "tag": ["영문", "일부유료"]},
+   {"t": "WSTS 반도체 통계", "u": "https://www.wsts.org/", "see": "세계 반도체 출하 통계와 전망", "tag": ["영문"]}
+  ],
+  "인터넷·소프트웨어": [
+   {"t": "ICT 통계포털", "u": "https://www.itstat.go.kr/", "see": "정보통신 산업의 생산·수출 통계", "tag": []},
+   {"t": "콘텐츠진흥원", "u": "https://www.kocca.kr/", "see": "콘텐츠 산업 동향 자료", "tag": []},
+   {"t": "모바일인덱스", "u": "https://www.mobileindex.com/mi-chart/realtime-rank", "see": "모바일 앱 순위 변화", "tag": ["일부유료"]}
+  ],
+  "바이오·헬스케어": [
+   {"t": "임상연구정보서비스", "u": "https://cris.nih.go.kr/", "see": "국내 임상연구 등록 현황과 단계", "tag": []},
+   {"t": "의약품안전나라", "u": "https://nedrug.mfds.go.kr/", "see": "국내 의약품 허가와 임상 승인", "tag": []},
+   {"t": "보건산업진흥원", "u": "https://www.khidi.or.kr/", "see": "제약·의료기기 산업 통계", "tag": []}
+  ],
+  "이차전지·전력": [
+   {"t": "SMM 리튬 가격", "u": "https://www.metal.com/Lithium", "see": "리튬 원료 가격 방향", "tag": ["영문", "일부유료"]},
+   {"t": "FRED 변압기 물가", "u": "https://fred.stlouisfed.org/series/WPU117409", "see": "미국 변압기 생산자물가 지수", "tag": ["영문"]},
+   {"t": "전력통계(EPSIS)", "u": "https://epsis.kpx.or.kr/epsisnew/", "see": "전력 수요·설비·거래 통계", "tag": []}
+  ],
+  "조선·방산·기계": [
+   {"t": "조선해양플랜트협회", "u": "https://www.koshipa.or.kr/", "see": "선박 수주·건조 동향", "tag": []},
+   {"t": "방위사업청", "u": "https://www.dapa.go.kr/", "see": "방위력 사업 일정과 발표", "tag": []},
+   {"t": "기계산업진흥회", "u": "https://www.koami.or.kr/", "see": "기계 수주·생산 동향", "tag": []}
+  ],
+  "자동차": [
+   {"t": "자동차모빌리티산업협회", "u": "https://www.kama.or.kr/", "see": "국내 생산·내수·수출 대수", "tag": []},
+   {"t": "수입차 등록 통계", "u": "https://www.kaida.co.kr/ko/statistics/NewRegistList.do", "see": "수입차 신규 등록과 점유율", "tag": []},
+   {"t": "자동차산업협동조합", "u": "https://www.kaica.or.kr/", "see": "자동차 부품 업계 동향", "tag": []}
+  ],
+  "금융": [
+   {"t": "금융투자협회 통계", "u": "https://freesis.kofia.or.kr/", "see": "예탁금·신용융자·펀드 자금", "tag": []},
+   {"t": "한국은행 ECOS", "u": "https://ecos.bok.or.kr/", "see": "금리와 예금·대출 통계", "tag": []}
+  ],
+  "소재": [
+   {"t": "KOMIS 광물가격", "u": "https://www.komis.or.kr/", "see": "비철·희소금속 가격 흐름", "tag": []},
+   {"t": "worldsteel 통계", "u": "https://worldsteel.org/data/", "see": "세계 조강 생산량", "tag": ["영문"]},
+   {"t": "SunSirs 원자재", "u": "https://www.sunsirs.com/kr/sectors-11.html", "see": "중국 원자재 현물 가격", "tag": []}
+  ],
+  "에너지·유틸리티": [
+   {"t": "오피넷 국제유가", "u": "https://www.opinet.co.kr/gloptotSelect.do", "see": "국제 유가와 석유제품 가격", "tag": []},
+   {"t": "전력통계(EPSIS)", "u": "https://epsis.kpx.or.kr/epsisnew/", "see": "전력 수요·설비·거래 통계", "tag": []}
+  ],
+  "건설·부동산": [
+   {"t": "국토교통 통계누리", "u": "https://stat.molit.go.kr/", "see": "인허가·착공·미분양 주택", "tag": []},
+   {"t": "부동산원 R-ONE", "u": "https://www.reb.or.kr/r-one/", "see": "주택 가격과 거래량 통계", "tag": []},
+   {"t": "대한건설협회", "u": "https://www.cak.or.kr/", "see": "건설 수주 동향", "tag": []}
+  ],
+  "운송": [
+   {"t": "상하이 컨테이너 운임", "u": "https://en.sse.net.cn/indices/scfinew.jsp", "see": "컨테이너 해상 운임 지수", "tag": ["영문"]},
+   {"t": "인천공항 통계", "u": "https://www.airport.kr/ap_ko/1037/subview.do", "see": "월별 여객·화물 실적", "tag": []},
+   {"t": "항공정보포털", "u": "https://www.airportal.go.kr/main.do", "see": "전국 공항 항공 수송 통계", "tag": []}
+  ],
+  "소비재": [
+   {"t": "면세점협회", "u": "https://www.kdfa.or.kr/", "see": "국내 면세점 매출 통계", "tag": []},
+   {"t": "국가통계포털", "u": "https://kosis.kr/", "see": "소매판매와 품목별 생산 통계", "tag": []}
+  ],
+  "유통·서비스": [
+   {"t": "관광 데이터랩", "u": "https://datalab.visitkorea.or.kr/", "see": "방한객과 관광 소비 흐름", "tag": []},
+   {"t": "산업부 보도자료", "u": "https://www.motir.go.kr/kor/article/ATCL3f49a5a8c", "see": "월간 유통업체 매출 발표", "tag": []},
+   {"t": "국가통계포털", "u": "https://kosis.kr/", "see": "소매판매와 품목별 생산 통계", "tag": []}
+  ],
+  "통신·미디어": [
+   {"t": "방송통신광고 통계", "u": "https://www.kobaco.co.kr/site/adstat/home", "see": "광고 경기와 매체별 광고비", "tag": []},
+   {"t": "영화관 입장권 통계", "u": "https://www.kobis.or.kr/", "see": "극장 관객 수와 흥행 순위", "tag": []},
+   {"t": "과학기술정보통신부", "u": "https://www.msit.go.kr/", "see": "통신 가입자 통계와 정책 발표", "tag": []}
+  ],
+  "지주·복합": []
+ },
+ "sectors": {
+  "디스플레이패널": [
+   {"t": "노바텍 월매출", "u": "https://www.novatek.com.tw/en-global/IR_info/ir_monthlysales", "see": "패널 구동칩 매출 흐름", "tag": ["영문"]},
+   {"t": "OLED-Info", "u": "https://www.oled-info.com/", "see": "OLED 투자와 업계 소식", "tag": ["영문"]}
+  ],
+  "디스플레이장비및부품": [
+   {"t": "노바텍 월매출", "u": "https://www.novatek.com.tw/en-global/IR_info/ir_monthlysales", "see": "패널 구동칩 매출 흐름", "tag": ["영문"]},
+   {"t": "OLED-Info", "u": "https://www.oled-info.com/", "see": "OLED 투자와 업계 소식", "tag": ["영문"]}
+  ],
+  "게임엔터테인먼트": [
+   {"t": "모바일인덱스", "u": "https://www.mobileindex.com/mi-chart/realtime-rank", "see": "모바일 앱 순위 변화", "tag": ["일부유료"]},
+   {"t": "스팀 인기 게임", "u": "https://store.steampowered.com/charts/mostplayed", "see": "PC 게임 동시 접속 순위", "tag": []},
+   {"t": "콘텐츠진흥원", "u": "https://www.kocca.kr/", "see": "콘텐츠 산업 동향 자료", "tag": []}
+  ],
+  "전기제품": [
+   {"t": "SMM 리튬 가격", "u": "https://www.metal.com/Lithium", "see": "리튬 원료 가격 방향", "tag": ["영문", "일부유료"]},
+   {"t": "배터리산업협회", "u": "https://www.k-bia.or.kr/", "see": "국내 이차전지 업계 동향", "tag": []},
+   {"t": "SNE리서치", "u": "https://www.sneresearch.com/kr/home/", "see": "배터리 사용량 집계 발표", "tag": ["일부유료"]}
+  ],
+  "전기장비": [
+   {"t": "FRED 변압기 물가", "u": "https://fred.stlouisfed.org/series/WPU117409", "see": "미국 변압기 생산자물가 지수", "tag": ["영문"]},
+   {"t": "전기산업진흥회", "u": "https://www.koema.or.kr/", "see": "전기기기 생산·수출 동향", "tag": []},
+   {"t": "전력통계(EPSIS)", "u": "https://epsis.kpx.or.kr/epsisnew/", "see": "전력 수요·설비·거래 통계", "tag": []}
+  ],
+  "에너지장비및서비스": [
+   {"t": "EnergyTrend 태양광", "u": "https://www.energytrend.com/solar-price.html", "see": "태양광 웨이퍼·모듈 가격", "tag": ["영문", "일부유료"]},
+   {"t": "전력통계(EPSIS)", "u": "https://epsis.kpx.or.kr/epsisnew/", "see": "전력 수요·설비·거래 통계", "tag": []}
+  ],
+  "조선": [
+   {"t": "조선해양플랜트협회", "u": "https://www.koshipa.or.kr/", "see": "선박 수주·건조 동향", "tag": []}
+  ],
+  "우주항공과국방": [
+   {"t": "방위사업청", "u": "https://www.dapa.go.kr/", "see": "방위력 사업 일정과 발표", "tag": []}
+  ],
+  "기계": [
+   {"t": "기계산업진흥회", "u": "https://www.koami.or.kr/", "see": "기계 수주·생산 동향", "tag": []}
+  ],
+  "철강": [
+   {"t": "worldsteel 통계", "u": "https://worldsteel.org/data/", "see": "세계 조강 생산량", "tag": ["영문"]},
+   {"t": "한국철강협회", "u": "https://www.kosa.or.kr/", "see": "국내 철강 생산·수출입", "tag": []},
+   {"t": "SunSirs 원자재", "u": "https://www.sunsirs.com/kr/sectors-11.html", "see": "중국 원자재 현물 가격", "tag": []}
+  ],
+  "비철금속": [
+   {"t": "KOMIS 광물가격", "u": "https://www.komis.or.kr/", "see": "비철·희소금속 가격 흐름", "tag": []}
+  ],
+  "화학": [
+   {"t": "화학산업협회", "u": "https://kpia.or.kr/", "see": "석유화학 제품 생산·수급", "tag": []},
+   {"t": "SunSirs 원자재", "u": "https://www.sunsirs.com/kr/sectors-11.html", "see": "중국 원자재 현물 가격", "tag": []}
+  ],
+  "해운사": [
+   {"t": "상하이 컨테이너 운임", "u": "https://en.sse.net.cn/indices/scfinew.jsp", "see": "컨테이너 해상 운임 지수", "tag": ["영문"]},
+   {"t": "해양진흥공사", "u": "https://www.kobc.or.kr/", "see": "해운 시황과 운임 지수", "tag": []}
+  ],
+  "항공사": [
+   {"t": "인천공항 통계", "u": "https://www.airport.kr/ap_ko/1037/subview.do", "see": "월별 여객·화물 실적", "tag": []},
+   {"t": "항공정보포털", "u": "https://www.airportal.go.kr/main.do", "see": "전국 공항 항공 수송 통계", "tag": []},
+   {"t": "오피넷 국제유가", "u": "https://www.opinet.co.kr/gloptotSelect.do", "see": "국제 유가와 석유제품 가격", "tag": []}
+  ],
+  "화장품": [
+   {"t": "면세점협회", "u": "https://www.kdfa.or.kr/", "see": "국내 면세점 매출 통계", "tag": []},
+   {"t": "대한화장품협회", "u": "https://kcia.or.kr/", "see": "화장품 생산·수출 자료", "tag": []}
+  ],
+  "식품": [
+   {"t": "FAO 식량가격지수", "u": "https://www.fao.org/worldfoodsituation/foodpricesindex/en/", "see": "국제 곡물·유지류 원가 흐름", "tag": ["영문"]},
+   {"t": "식품산업통계(aT)", "u": "https://www.atfis.or.kr/", "see": "식품 품목별 시장 통계", "tag": []},
+   {"t": "식품산업협회", "u": "https://www.kfia.or.kr/", "see": "식품 업계 생산·동향", "tag": []}
+  ],
+  "방송과엔터테인먼트": [
+   {"t": "영화관 입장권 통계", "u": "https://www.kobis.or.kr/", "see": "극장 관객 수와 흥행 순위", "tag": []},
+   {"t": "콘텐츠진흥원", "u": "https://www.kocca.kr/", "see": "콘텐츠 산업 동향 자료", "tag": []},
+   {"t": "방송통신광고 통계", "u": "https://www.kobaco.co.kr/site/adstat/home", "see": "광고 경기와 매체별 광고비", "tag": []}
+  ]
+ },
+ "macro": [
+  {"t": "FOMC 일정", "u": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm", "see": "미국 기준금리 회의 날짜와 성명", "tag": ["영문"]},
+  {"t": "금통위 일정", "u": "https://www.bok.or.kr/portal/singl/crncyPolicyDrcMtg/listYear.do?mtgSe=A&menuNo=200755", "see": "한국은행 통화정책 회의 날짜", "tag": []},
+  {"t": "경제 캘린더", "u": "https://kr.tradingview.com/economic-calendar/", "see": "나라별 지표 발표 일정", "tag": []},
+  {"t": "미 10년 금리", "u": "https://fred.stlouisfed.org/series/DGS10", "see": "미국 10년 국채 금리 흐름", "tag": ["영문"]},
+  {"t": "하이일드 가산금리", "u": "https://fred.stlouisfed.org/series/BAMLH0A0HYM2", "see": "신용 위험을 보여 주는 가산금리", "tag": ["영문"]},
+  {"t": "연준 총자산", "u": "https://fred.stlouisfed.org/series/WALCL", "see": "연준이 푼 돈의 증감", "tag": ["영문"]},
+  {"t": "수출입 통계", "u": "https://www.tradedata.go.kr/cts/index.do", "see": "관세청 품목·나라별 수출입", "tag": []}
+ ]
+}

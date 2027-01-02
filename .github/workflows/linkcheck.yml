@@ -1,0 +1,38 @@
+name: link-check
+
+# 저장소에는 .github/workflows/linkcheck.yml 로 둔다. check_links.py 와 links.json 은 저장소 맨 위.
+# 첫 화면으로 튕기거나 없어진 주소가 있으면 실패한다. 봇 차단(403 등)은 경고와 보고서에만 남긴다.
+
+on:
+  schedule:
+    - cron: '17 7 * * 1'          # 매주 월요일 07:17
+      timezone: Asia/Seoul
+  workflow_dispatch:
+  push:
+    paths: ['links.json', 'check_links.py', '.github/workflows/linkcheck.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: link-check
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: 점검기 자체 시험
+        run: python -B check_links.py --self-test
+      - name: 링크 점검
+        run: python -B check_links.py --links links.json --report link-report.md
+      - name: 보고서를 실행 요약에 싣기
+        if: always()
+        run: if [ -f link-report.md ]; then cat link-report.md >> "$GITHUB_STEP_SUMMARY"; fi

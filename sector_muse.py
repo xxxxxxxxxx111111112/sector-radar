@@ -31,7 +31,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCHEMA_VERSION = 2
@@ -1049,28 +1049,33 @@ def load_quotes(ctx, stocks):
     return out
 
 
-def load_flows(ctx, st, pages, today_ok):
-    """일별 외국인·기관 순매수 주식 수. 확정되지 않은 당일 행은 today_ok일 때만 쓴다."""
-    rows = st.get('flow') or {}
-    done = st.get('flowPages', 0)
-    while done < pages:
-        cur = min(rows) if rows else None
-        u = NAVER + 'stock/{}/trend?pageSize=60'.format(st['code']) + ('&bizdate={}'.format(cur) if cur else '')
-        j = ctx.fetch_json(u, label='네이버 수급 ' + st['name'])
-        if j is None:
-            st['flowFail'] = True
-            break
-        done += 1
-        before = len(rows)
-        for r in j if isinstance(j, list) else []:
-            f, o = num(r.get('foreignerPureBuyQuant')), num(r.get('organPureBuyQuant'))
-            d = int(r.get('bizdate') or 0)
-            if d and f is not None and o is not None and (d < ymd(now_kst()) or today_ok):
-                rows[d] = (f, o)
-        if len(rows) == before or len(j) < 60:
-            done = max(done, pages)
+def load_flows(ctx, st, pages, today_ok, today=None):
+    """일별 외국인·기관 순매수 주식 수를 pages쪽(한 쪽 60거래일)까지 받는다. 확정되지 않은 당일 행은 today_ok일 때만 쓴다.
+
+    네이버의 bizdate는 그날을 뺀 상한이다. 당일을 쓰지 않을 때 오늘을 적어 물으면 첫 쪽부터 확정된 60거래일이 온다.
+    flowPages 제대로 받은 쪽 수, flowCursor 원본에서 가장 이른 날짜, flowExhausted 더 받을 것이 없음, flowFail 마지막 조회가 실패함, flowAsk 물은 횟수.
+    """
+    today, rows = today or ymd(now_kst()), st.get('flow') or {}
     st['flow'] = rows
-    st['flowPages'] = done
+    st.setdefault('flowPages', 0)
+    while st['flowPages'] < pages and not st.get('flowExhausted'):
+        cur = st.get('flowCursor') or (min(rows) if rows else None if today_ok else today)
+        j = ctx.fetch_json(NAVER + 'stock/{}/trend?pageSize=60'.format(st['code']) + ('&bizdate={}'.format(cur) if cur else ''), label='네이버 수급 ' + st['name'])
+        st['flowAsk'] = st.get('flowAsk', 0) + 1
+        got = {}
+        for r in j if isinstance(j, list) else []:
+            d = num(r.get('bizdate')) if isinstance(r, dict) else None
+            if d:
+                got[int(d)] = num(r.get('foreignerPureBuyQuant')), num(r.get('organPureBuyQuant'))
+        st['flowFail'] = not isinstance(j, list) or bool(j) and not got
+        if st['flowFail']:
+            break
+        st['flowPages'] += 1
+        rows.update({d: v for d, v in got.items() if None not in v and (d < today or today_ok)})
+        low = min(got, default=None)      # 값이 빈 날도 세어야 다음 쪽을 이어서 묻는다
+        if len(j) < 60 or cur and low >= cur:
+            st['flowExhausted'] = True
+        st['flowCursor'] = low or cur
     return True
 
 
@@ -1728,13 +1733,13 @@ def prepare_stocks(ctx, P, stocks, pages, live, stage, lo, hi):
     """시세와 수급을 받아 정리한다. 이미 받은 종목은 부족한 수급 쪽수만 더 받는다."""
     cal = P['cal']
     new = [s for s in stocks if 'close' not in s]
-    need = [s for s in stocks if s.get('flowPages', 0) < pages]
+    need = [s for s in stocks if s.get('flowPages', 0) < pages and not s.get('flowExhausted')]
 
     def bars(s):
         return load_bars(ctx, s, cal, live)
 
     def fl(s):
-        return load_flows(ctx, s, pages, P['todayFlowOk'])
+        return load_flows(ctx, s, pages, P['todayFlowOk'], P.get('today'))
     with ThreadPoolExecutor(max_workers=2) as two:      # 서로 다른 사이트라 함께 받는다. 진행률은 오래 걸리는 쪽만 표시한다
         a = two.submit(ctx.pmap, bars, new, 10, stage, lo, hi, '정규장 일봉 조회')
         b = two.submit(ctx.pmap, fl, need, 10, *([] if new else [stage, lo, hi, '기관·외국인 수급 조회']))
@@ -1815,26 +1820,13 @@ def stage2(ctx, P, leaders, by, warns, live):
         elif x['avgValue'] < P['min_value']:
             n = sum(1 for v in x['close'][-20:] if v)
             why = '20일 평균 거래대금 {:.1f}억(기준 {:g}억 미만{})'.format(x['avgValue'], P['min_value'], '' if n >= 15 else ', 시세가 있는 날 {}일'.format(n))
-        elif not x['flow']:
-            why = '수급 조회 실패'
-        elif P['flowDate'] not in x['flow']:
-            why = '수급 확정일이 {}로 기준일({})과 다름'.format(dash(max(x['flow'])), dash(P['flowDate']))
         else:
-            first = min(x['flow'])
-            use = [d for d in days if d >= first]
-            miss = sum(1 for d in use if d not in x['flow'])
-            if len(use) < OSC_WINDOW + 20:
-                why = '수급 이력 {}일(최소 {}일 필요: 신규 상장 등)'.format(len(use), OSC_WINDOW + 20)
-            elif miss > 5:
-                why = '수급 기록이 {}일 비어 있음'.format(miss)
+            q = flow_features(days, x['flow'], x['shares'], P['osc_pct'], error=x.get('flowFail'))
+            why = flow_why_text(q['why'], P['flowDate']) if q['why'] else None
         if why:
             excluded.append({'code': x['code'], 'name': x['name'], 'sector': x['sector'], 'reason': why})
             continue
-        ff = [x['flow'].get(d, (0.0, 0.0))[0] / x['shares'] * 100 for d in use]
-        oo = [x['flow'].get(d, (0.0, 0.0))[1] / x['shares'] * 100 for d in use]
-        f = [a + b for a, b in zip(ff, oo)]
-        macd, sig, osc = flow_oscillator(f)
-        c = classify_osc(osc, f, P['osc_pct'])
+        c, osc, use = q['class'], q['line'], q['days']
         s5, s20 = flow_sums(x, use[-5:]), flow_sums(x, use[-20:])
         cl = [v for v in x['close'] if v]
         px = [x['closeBy'].get(d) for d in use[-SERIES_DAYS:]]      # 그림의 가로축은 수급 확정일까지의 거래일
@@ -1843,13 +1835,13 @@ def stage2(ctx, P, leaders, by, warns, live):
             'price': rnd(x['last'], 1), 'priceSrc': x['priceSrc'], 'capEok': rnd(x['cap'], 0), 'avgValueEok': rnd(x['avgValue'], 1),
             'ret1': rnd(ret_n(x['close'], 1)), 'ret5': rnd(ret_n(x['close'], 5)), 'ret20': rnd(ret_n(x['close'], 20)), 'ret60': rnd(ret_n(x['close'], 60)),
             'fromHigh60': rnd((cl[-1] / max(cl[-60:]) - 1) * 100),
-            'streakForeign': streak(ff[-HIST_DAYS:]), 'streakInst': streak(oo[-HIST_DAYS:]), 'streakBoth': streak(f[-HIST_DAYS:]),
+            'streakForeign': q['runF'], 'streakInst': q['runI'], 'streakBoth': q['run'],
             'status': c['status'], 'osc': rnd(c['osc'], 5), 'oscPrev': rnd(osc[-2], 5), 'oscPct': rnd(c['pct'], 1), 'oscPct3': rnd(c['pct3'], 1), 'oscZ': rnd(c['z']),
-            'macd': rnd(macd[-1], 5), 'signal': rnd(sig[-1], 5), 'rising': c['rising'], 'flipDays': c['flipDays'], 'turnReasons': c['reasons'], 'failReasons': c['fails'],
-            'foreign5': rnd(s5[2], 1), 'inst5': rnd(s5[3], 1), 'flow5Pct': rnd((s5[0] + s5[1]) / x['shares'] * 100, 3),
-            'foreign20': rnd(s20[2], 1), 'inst20': rnd(s20[3], 1), 'flow20Pct': rnd((s20[0] + s20[1]) / x['shares'] * 100, 3),
+            'macd': rnd(q['macd'][-1], 5), 'signal': rnd(q['signal'][-1], 5), 'rising': c['rising'], 'flipDays': c['flipDays'], 'turnReasons': c['reasons'], 'failReasons': c['fails'],
+            'foreign5': rnd(s5[2], 1), 'inst5': rnd(s5[3], 1), 'flow5Pct': rnd(sum(q['w5']), 3),
+            'foreign20': rnd(s20[2], 1), 'inst20': rnd(s20[3], 1), 'flow20Pct': rnd(sum(q['w20']), 3),
             # signal = macd - osc. 자료 크기를 줄이려고 따로 싣지 않는다
-            'series': {'osc': [rnd(v, 4) for v in osc[-SERIES_DAYS:]], 'macd': [rnd(v, 4) for v in macd[-SERIES_DAYS:]], 'flowPct': [rnd(v, 3) for v in f[-SERIES_DAYS:]], 'price': [rnd(v, 1) for v in px]},
+            'series': {'osc': [rnd(v, 4) for v in q['show']], 'macd': [rnd(v, 4) for v in q['macd'][-SERIES_DAYS:]], 'flowPct': [rnd(v, 3) for v in q['both'][-SERIES_DAYS:]], 'price': [rnd(v, 1) for v in px]},
             'flags': list(warns.get(x['code'], [])), '_st': x})
     order = {'turn': 0, 'deep': 1, 'zone': 2, 'none': 3}
     rows.sort(key=lambda r: (order[r['status']], r['oscPct'], r['code']))
@@ -2034,16 +2026,6 @@ def pick_targets(stocks, t):
     return [c for _, c in sorted(v)[:TARGETS]]
 
 
-def flow_osc(P, x):
-    """(거래일 목록, 오실레이터). 수급이 없거나 이력이 모자라면 None."""
-    f, use = x['flow'] or {}, []
-    for d in reversed(P['flowDays']):      # 빠진 날을 0으로 보지 않고, 그 뒤로 이어진 날만 쓴다
-        if d not in f:
-            break
-        use.insert(0, d)
-    return (use, flow_oscillator([sum(f[d]) / x['shares'] * 100 for d in use])[2]) if len(use) >= OSC_WINDOW + 20 else None
-
-
 def load_ohlc(ctx, x, cal, end):
     """[(날짜, 시가, 고가, 저가, 종가, 거래량)] 수급 확정일(end)까지. 거래정지일(거래량 0)도 증권사 차트처럼 평균에 넣는다.
 
@@ -2119,23 +2101,17 @@ def month_high(cal, close):
 
 def company_row(P, x, sid, sector, flags):
     """기업 한 줄: 현재가, 수급이 비었나 찼나, 기관 누적 순매수, 그림 자료."""
-    fo, fill, osc, f = flow_osc(P, x), {}, {}, x['flow'] or {}
-    show = P['flowDays'][-SERIES_DAYS:]
-    if fo:
-        use, o = fo
-        for i in range(OSC_WINDOW - 1, len(use)):
-            fill[use[i]], osc[use[i]] = pct_rank(o[i - OSC_WINDOW + 1:i + 1], o[i]), o[i]
-    now, prev = P['flowDays'][-1], P['flowDays'][-2]
-    s5, s20 = [flow_sums(x, w) if all(d in f for d in w) else None for w in (P['flowDays'][-5:], P['flowDays'][-20:])]
+    f, show = x['flow'] or {}, P['flowDays'][-SERIES_DAYS:]
+    q = flow_features(P['flowDays'], f, x['shares'], P.get('osc_pct', DEFAULTS['osc_pct']), error=x.get('flowFail'))
     run, held = 0.0, []
     for d in show:      # 빠진 날부터는 누적을 알 수 없다
         run = None if run is None or d not in f else run + f[d][1] / x['shares'] * 100
         held.append(rnd(run, 3))
     return {
         'code': x['code'], 'name': x['name'], 'market': x['market'], 'sectorId': sid, 'sector': sector, 'price': rnd(x['last'], 1), 'capEok': rnd(x['cap'], 0), **{'ret{}'.format(n): rnd(ret_n(x['close'], n)) for n in (1, 5, 20, 60)},
-        'fill': rnd(fill.get(now), 0), 'up': osc[now] > osc[prev] if now in osc and prev in osc and osc[now] != osc[prev] else None,
-        'flow5Pct': rnd((s5[0] + s5[1]) / x['shares'] * 100, 3) if s5 else None, 'inst20Pct': rnd(s20[1] / x['shares'] * 100, 3) if s20 else None,
-        'series': {'osc': [rnd(osc.get(d), 4) for d in show], 'inst': held}, 'high12': x.get('high12'), 'chart': x.get('chart'), 'flags': flags}
+        'fill': q['fill'], 'up': None if q['up'] is None else q['up'] == 1,
+        'flow5Pct': rnd(sum(q['w5']), 3) if q['w5'] else None, 'inst20Pct': rnd(q['w20'][1], 3) if q['w20'] else None,
+        'series': {'osc': [rnd(v, 4) for v in q['show']], 'inst': held}, 'high12': x.get('high12'), 'chart': x.get('chart'), 'flags': flags}
 
 
 def rotation_view(ctx, P, rows1, by, warns, live, old=None):
@@ -2336,7 +2312,7 @@ def board_load(ctx, P, uni, live):
     want = [s for s in uni if not s['halt'] and not s.get('flowPages') and (s['cap'] >= TURN_CAP or s['code'] in hot or any(bar_value(B[s['code']], i) >= CLOSE_VALUE for i in range(n - REC_DAYS - 2, n)))]
 
     def fl(s):
-        return load_flows(ctx, s, 1, P['todayFlowOk'])
+        return load_flows(ctx, s, 1, P['todayFlowOk'], P.get('today'))
     ctx.pmap(fl, want, 10)
     P['bars'] = B
 
@@ -2452,6 +2428,231 @@ def board_view(ctx, P, secs, uni, warns, live):
             'close': size(pick), 'limit': size(now['limit']), 'touch': size(now['touch']), 'vol': size(now['vol']),
             'dry': [[c, now['dry'][c]] for c in sorted(now['dry'], key=lambda c: -bar_value(B[c], e - 1))], 'past': past,
             'gap': {'market': mkt, 'close': [rnd(mean(opened)) if opened else None, len(opened), len(kinds['close'])], 'rows': rows}, 'rec': rec, 'money': board_money(P, uni), 'check': BOARD_CHECK, 'rules': BOARD_RULES}
+
+
+# =====================================================================
+# 수급 오실레이터: 모든 기업에 같은 식을 쓴다. 섹터의 추세나 업종 순위는 보지 않는다
+# =====================================================================
+FLOW_VER, FLOW_NEED, FLOW_LOOK = 1, OSC_WINDOW + 20, 120      # 자료 형식, 이어진 거래일 하한, 되짚는 거래일 수(네이버 두 쪽)
+FLOW_COLS = ['fill', 'pct', 'p3', 'st', 'up', 'flip', 'rsn', 'z', 'run', 'runF', 'runI', 'f5', 'i5', 'f20', 'i20', 'm120', 'max', 'osc']
+FLOW_KEYS = ['ver', 'asOf', 'oscPct', 'need', 'days', 'asked', 'missed', 'reused', 'cols', 'rows']
+FLOW_ST = {'none': 0, 'zone': 1, 'deep': 2, 'turn': 3}
+FLOW_WHY = {'halt': 1, 'nodata': 1, 'fetch': 1, 'date': 2, 'short': 2, 'gap': 2}      # 계산하지 못한 이유와 그 줄의 칸 수
+OSC_MISS, OSC_CHARS, OSC_TOP = '.', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvw', 29      # 막대 한 칸 = 한 글자. 가운데 글자 '3'이 0이다
+# 칸마다 (정수만, 최소, 최대, 비어도 되는가). 공개 파일에는 이 범위를 벗어난 줄을 싣지 않는다
+FLOW_RANGE = {'fill': (1, 0, 100, 0), 'pct': (0, 0, 100, 0), 'p3': (0, 0, 100, 0), 'st': (1, 0, 3, 0), 'up': (1, 0, 1, 1), 'flip': (1, 0, 3, 0), 'rsn': (1, 1, 7, 0), 'z': (0, -8, 8, 0),
+              'run': (1, -20, 20, 1), 'runF': (1, -20, 20, 1), 'runI': (1, -20, 20, 1), 'f5': (0, -1e4, 1e4, 1), 'i5': (0, -1e4, 1e4, 1), 'f20': (0, -1e4, 1e4, 1), 'i20': (0, -1e4, 1e4, 1),
+              'm120': (1, -100, 100000, 1), 'max': (0, 0, 1e5, 0)}
+FLOW_BUDGET, FLOW_STOP = 360.0, 10      # 모든 기업 수급에 쓰는 최대 시간(초), 잇달아 이만큼 실패하면 막힌 것으로 보고 그만 묻는다
+
+
+def flow_window(days, flow, shares, n):
+    """최근 n거래일의 (외국인, 기관) 순매수 ÷ 상장주식 수(%). 하루라도 빠지면 None. 빠진 날을 0으로 보지 않는다."""
+    w = days[-n:]
+    if not flow or not shares or shares <= 0 or len(w) < n or any(d not in flow for d in w):
+        return None
+    return tuple(sum(flow[d][j] for d in w) / shares * 100 for j in (0, 1))
+
+
+def flow_pct(days, flow, shares, n):
+    w = flow_window(days, flow, shares, n)
+    return None if w is None else rnd(sum(w)) + 0.0
+
+
+def osc_text(v):
+    """막대 60칸을 글자 60개로 줄인다. (절댓값 최대, 글자열). 0이 아닌 값은 아무리 작아도 부호가 남는다."""
+    mx = max((abs(x) for x in v if x is not None), default=0.0)
+
+    def ch(x):
+        if x is None:
+            return OSC_MISS
+        k = int(round(x / mx * OSC_TOP)) if mx else 0
+        return OSC_CHARS[OSC_TOP + (k or (x > 0) - (x < 0))]
+    return rnd(mx, 5), ''.join(ch(x) for x in [None] * (SERIES_DAYS - len(v)) + v)
+
+
+def flow_features(days, flow, shares, osc_pct, *, stopped=False, error=None, params=OSC_PARAMS):
+    """수급 오실레이터의 하나뿐인 계산. days는 수급 확정일로 끝나는 거래일 목록, flow는 {날짜: (외국인, 기관) 순매수 주식 수}.
+
+    확정일부터 거꾸로 세어 하루라도 빠지면 그 앞은 쓰지 않는다. 이어진 날이 FLOW_NEED일보다 짧으면 why에 [이유, 덧붙일 값]을 적고 나머지는 비운다.
+    """
+    flow, use = flow or {}, []
+    for d in reversed(days[-FLOW_LOOK:]):
+        if d not in flow:
+            break
+        use.append(d)
+    use.reverse()
+    n, why = len(use), None
+    if stopped:
+        why = ['halt']      # 거래가 멈춘 동안 0으로 쌓인 수급으로 빈집을 매기지 않는다
+    elif not shares or shares <= 0 or not flow and not error:
+        why = ['nodata']
+    elif error:
+        why = ['fetch']      # 두 쪽 중 한 쪽만 받은 것을 신규 상장으로 적지 않는다
+    elif not n:
+        why = ['date', dash(max([d for d in flow if d <= days[-1]] or flow))]
+    elif n < FLOW_NEED:
+        why = ['short' if n == sum(1 for d in days if d in flow) else 'gap', n]
+    q = {'why': why, 'n': n, 'days': use, 'show': [None] * min(SERIES_DAYS, len(days)), 'class': None}
+    q.update({k: None for k in FLOW_COLS})
+    for k in (5, 20):
+        w = flow_window(days, flow, shares, k)
+        q['w{}'.format(k)] = w
+        if w:
+            q['f{}'.format(k)], q['i{}'.format(k)] = [rnd(x, 3) + 0.0 for x in w]
+    if why:
+        return q
+    ff, oo = [[flow[d][j] / shares * 100 for d in use] for j in (0, 1)]
+    a = [sum(flow[d]) / shares * 100 for d in use]
+    macd, sig, osc = flow_oscillator(a, params)
+    c = classify_osc(osc, a, osc_pct)
+    st = c['status']
+    q['show'] = [osc[i] if i >= OSC_WINDOW - 1 else None for i in range(max(0, n - SERIES_DAYS), n)]      # 60일을 채운 날부터 그린다
+    q['show'] = [None] * (min(SERIES_DAYS, len(days)) - len(q['show'])) + q['show']
+    mx, text = osc_text(q['show'])
+    q.update({'foreign': ff, 'inst': oo, 'both': a, 'macd': macd, 'signal': sig, 'line': osc, 'class': c,
+              'fill': int(round(c['pct'])), 'pct': rnd(c['pct'], 1), 'p3': rnd(c['pct3'], 1), 'st': FLOW_ST[st], 'up': None if osc[-1] == osc[-2] else int(osc[-1] > osc[-2]), 'flip': c['flipDays'] or 0,
+              'rsn': (c['rising'] + 2 * bool(c['flipDays'])) if st == 'turn' else 4 if st == 'deep' else 5 if st == 'zone' else 6 if c['osc'] >= 0 else 7,
+              'z': rnd(c['z']) + 0.0, 'max': mx, 'osc': text})
+    if q['w20']:
+        q['runF'], q['runI'], q['run'] = streak(ff[-HIST_DAYS:]), streak(oo[-HIST_DAYS:]), streak(a[-HIST_DAYS:])
+    return q
+
+
+def flow_why_text(why, end):
+    """계산하지 못한 이유를 목록에 적을 말로."""
+    v = why[-1]
+    return {'halt': '거래정지', 'nodata': '수급 기록 없음', 'fetch': '수급 조회 실패', 'date': '수급 확정일이 {}로 기준일({})과 다름'.format(v, dash(end)),
+            'short': '수급 이력 {}일(최소 {}일 필요: 신규 상장 등)'.format(v, FLOW_NEED), 'gap': '수급 기록이 빠진 날이 있어 이어진 날이 {}일뿐(최소 {}일 필요)'.format(v, FLOW_NEED)}[why[0]]
+
+
+def line_gap(s, cal, end, n=120):
+    """확정일 종가가 n일 평균선에서 얼마나 떨어져 있나(정수 %). 종가가 하루라도 비면 None. 이미 받아 둔 종가만 쓴다."""
+    c, e = s['close'] if s.get('close') and s['close'][-1] else s.get('uc') or [], cal.index(end) + 1
+    w = c[max(0, e - n):e]
+    return int(round((w[-1] / mean(w) - 1) * 100)) if len(w) == n and all(x and x > 0 for x in w) else None
+
+
+def flow_row_ok(r):
+    """모든 기업 수급의 한 줄이 약속한 모양인가."""
+    if not isinstance(r, list) or not r:
+        return False
+    if isinstance(r[0], str):
+        if len(r) != FLOW_WHY.get(r[0]):
+            return False
+        return len(r) == 1 or (isinstance(r[1], str) and bool(re.fullmatch(r'\d{4}-\d\d-\d\d', r[1])) if r[0] == 'date' else type(r[1]) is int and 0 < r[1] < FLOW_NEED)
+    if len(r) != len(FLOW_COLS) or not isinstance(r[-1], str) or len(r[-1]) != SERIES_DAYS:
+        return False
+    for k, x in zip(FLOW_COLS, r[:-1]):
+        whole, lo, hi, empty = FLOW_RANGE[k]
+        if x is None and empty:
+            continue
+        if type(x) not in ((int,) if whole else (int, float)) or not lo <= x <= hi:
+            return False
+    bars = r[-1].lstrip(OSC_MISS)
+    return len(bars) >= FLOW_NEED - OSC_WINDOW + 1 and set(bars) <= set(OSC_CHARS)
+
+
+def flow_problem(f, codes):
+    """모든 기업 수급 묶음이 깨졌으면 그 이유 한 줄. 멀쩡하면 None."""
+    if not isinstance(f, dict) or f.get('ver') != FLOW_VER or f.get('cols') != FLOW_COLS or (f.get('need'), f.get('days')) != (FLOW_NEED, SERIES_DAYS) or set(f) != set(FLOW_KEYS):
+        return '버전이나 칸이 다릅니다'
+    if not re.fullmatch(r'\d{4}-\d\d-\d\d', str(f['asOf'])) or type(f['oscPct']) not in (int, float) or any(type(f[k]) is not int or f[k] < 0 for k in ('asked', 'missed', 'reused')) or not isinstance(f['rows'], dict):
+        return '머리글 값이 다릅니다'
+    a, b = set(f['rows']), set(codes)
+    if a != b:
+        return '기업 목록과 맞지 않습니다(빠진 곳 {}, 남는 곳 {})'.format(len(b - a), len(a - b))
+    bad = [c for c, r in f['rows'].items() if not flow_row_ok(r)]
+    return '{}곳의 값이 약속한 범위를 벗어났습니다({})'.format(len(bad), ', '.join(bad[:3])) if bad else None
+
+
+def public_flow_all(flow, universe_codes):
+    """공개 파일에 실을 모든 기업 수급. 여기 적은 항목만 옮기고, 모양이 다른 줄은 옮기지 않는다(그러면 사이트 만들기가 멈춘다)."""
+    codes = list(universe_codes)
+    if not isinstance(flow, dict) or not isinstance(flow.get('rows'), dict):
+        return None
+    rows = {c: list(flow['rows'][c]) for c in codes if flow_row_ok(flow['rows'].get(c))}
+    out = {k: list(FLOW_COLS) if k == 'cols' and flow.get(k) == FLOW_COLS else rows if k == 'rows' else flow.get(k) for k in FLOW_KEYS}
+    return out if flow_problem(out, rows) is None else None
+
+
+def flow_counts(flow):
+    """{전체, 계산한 곳, 변곡, 깊은 빈집, 과매도권, 이유별}. 화면과 검사에서 같은 셈을 쓰도록 여기서 센다."""
+    v = list(((flow or {}).get('rows') or {}).values())
+    ok, k = [r for r in v if len(r) == len(FLOW_COLS)], FLOW_COLS.index('st')
+    return {'total': len(v), 'valid': len(ok), **{n: sum(r[k] == i for r in ok) for n, i in FLOW_ST.items()}, 'byWhy': dict(Counter(r[0] for r in v if len(r) < 3))}
+
+
+def flow_all(ctx, P, uni, market, old=None, budget=FLOW_BUDGET):
+    """시장 목록의 모든 기업에 수급 오실레이터를 낸다. 다른 계산이 모두 끝난 뒤에 불러서, 여기서 조회가 막혀도 앞의 결과는 그대로다.
+
+    수급은 저녁에 한 번만 확정되므로 기준일이 같은 직전 결과가 있으면 그 줄을 이어 쓰고 다시 묻지 않는다. 이유만 적혀 있던 기업은 다시 묻는다.
+    """
+    days, rows_u, old = P['flowDays'], market['universe']['rows'], old or {}
+    by = {s['code']: s for s in uni}
+    order = [by[r[0]] for r in rows_u]
+    stop = {s['code'] for s in order if s['halt']} | set(P.get('stop') or ())
+    head = {'ver': FLOW_VER, 'asOf': dash(P['flowDate']), 'oscPct': P['osc_pct'], 'need': FLOW_NEED, 'days': SERIES_DAYS}
+    prev = old.get('flow') if isinstance(old.get('flow'), dict) else {}
+    same = all(prev.get(k) == v for k, v in head.items()) and prev.get('cols') == FLOW_COLS and isinstance(prev.get('rows'), dict)
+    before = prev['rows'] if same else {}
+    u = ((old.get('market') or {}).get('universe') or {}) if same else {}
+    sums = {r[0]: r[-2:] for r in u.get('rows') or []} if u.get('cols') == UNI_COLS else {}
+
+    def whole(s):      # 두 쪽을 받았거나 더 받을 것이 없다
+        return s.get('flow') and not s.get('flowFail') and (s.get('flowPages', 0) >= 2 or s.get('flowExhausted'))
+
+    def again(s):      # 직전 결과를 그대로 써도 되는가. 이번에 받은 첫 쪽이 있으면 5일·20일 합계를 견준다
+        r = before.get(s['code'])
+        if s['code'] in stop or not flow_row_ok(r) or len(r) != len(FLOW_COLS):
+            return False
+        if not s.get('flow'):
+            return True
+        v = dict(zip(FLOW_COLS, r))
+        for n in (5, 20):
+            w = flow_window(days, s['flow'], s['shares'], n)
+            if w is None or any(v[k] is None or abs(v[k] - x) > 0.0015 + abs(x) * 0.001 for k, x in zip(('f{}'.format(n), 'i{}'.format(n)), w)):
+                return False
+        return True
+    keep = {s['code'] for s in order if not whole(s) and again(s)}
+    need = sorted((s for s in order if s['code'] not in stop and s['code'] not in keep and not whole(s)), key=lambda s: -s['cap'])      # 시간이 모자라면 큰 기업부터 채운다
+    host, t0, asked0 = urllib.parse.urlsplit(NAVER).netloc, time.time(), sum(s.get('flowAsk', 0) for s in order)
+
+    def closed():
+        return time.time() - t0 > budget or ctx.row.get(host, 0) >= FLOW_STOP
+
+    def fl(s):
+        if closed():
+            s['flowFail'] = True
+            return False
+        return load_flows(ctx, s, 2, P['todayFlowOk'], P.get('today'))
+    ctx.pmap(fl, need, 12, 3, 98, 99.5, '모든 기업 수급 조회')
+    left = [s for s in need if s.get('flowFail')]
+    if left and not closed():
+        ctx.pmap(fl, left, 3)      # 잠깐 끊긴 것일 수 있어 한 번만 천천히 더 묻는다
+    missed = sum(1 for s in need if s.get('flowFail') or not s.get('flowPages'))
+    rows, a, b = {}, UNI_COLS.index('f5'), UNI_COLS.index('f20')
+    for s in order:
+        c = s['code']
+        if c in keep:
+            rows[c] = before[c]
+            continue
+        q = flow_features(days, s.get('flow'), s['shares'], P['osc_pct'], stopped=c in stop, error=s.get('flowFail'))
+        q['m120'] = None if q['why'] else line_gap(s, P['cal'], P['flowDate'])
+        rows[c] = q['why'] or [q[k] for k in FLOW_COLS]
+    for r in rows_u:      # 시장 표의 5일·20일 수급도 새로 받은 값으로 채운다
+        s, v = by[r[0]], dict(zip(FLOW_COLS, rows[r[0]]))
+        for i, n, j in ((a, 5, 0), (b, 20, 1)):
+            x = flow_pct(days, s.get('flow'), s['shares'], n)
+            if x is None and r[0] in keep:
+                x = sums[r[0]][j] if r[0] in sums else rnd(v['f{}'.format(n)] + v['i{}'.format(n)]) + 0.0
+            r[i] = x
+    return {**head, 'asked': sum(s.get('flowAsk', 0) for s in order) - asked0, 'missed': missed, 'reused': len(keep), 'cols': list(FLOW_COLS), 'rows': rows}
+
+
+def flow_gap(flow):
+    """수급을 받지 못한 기업이 많으면 화면 위에 띄울 한 줄."""
+    return ['{}곳의 외국인·기관 수급을 받지 못해 수급 오실레이터가 비어 있습니다. 다음 갱신 때 다시 받습니다.'.format(flow['missed'])] if flow and flow['missed'] > max(10, flow['asked'] * 0.03) else []
 
 
 # =====================================================================
@@ -2601,11 +2802,8 @@ def market_view(ctx, P, secs, rows1, uni, themes, warns, live, flows, fx, us):
         ths.append({'id': t['id'], 'name': t['name'], 'm': [at[s['code']] for s in m], 'r': r, 'up': [up_share(m, n) for n in PERIODS], 'c': stats(daily_mean(m)), 'ic': theme_industries(m, hits, pos, kret)})
     ths.sort(key=lambda t: (t['r'][0] is None, -(t['r'][0] or 0)))
     fd = P['flowDays']
-
-    def flow_pct(s, n):
-        return rnd(sum(sum(s['flow'].get(d, (0.0, 0.0))) for d in fd[-n:]) / s['shares'] * 100, 2) if s.get('flow') and P['flowDate'] in s['flow'] else None
     rows = [[s['code'], s['name'], pos[s['indId']], 0 if s['market'] == 'KOSPI' else 1, rnd(s['cap'], 0), rnd(next((x for x in reversed(s['uc']) if x), None), 0)]
-            + [rnd(s['ur'][n], 1) for n in PERIODS] + [rnd(s['uh'], 1), s['us'], rnd(s['val'], 0), flow_pct(s, 5), flow_pct(s, 20)] for s in uni]
+            + [rnd(s['ur'][n], 1) for n in PERIODS] + [rnd(s['uh'], 1), s['us'], rnd(s['val'], 0), flow_pct(fd, s.get('flow'), s['shares'], 5), flow_pct(fd, s.get('flow'), s['shares'], 20)] for s in uni]
     # 시장 폭과 장세
     br = {}
     for mk in ('KOSPI', 'KOSDAQ'):
@@ -2675,8 +2873,11 @@ def score_stage3(r, vacancy, krx_ok=True):
         return
     r['score3'] = rnd(sum(pts.values()), 1)
     hits = sum(1 for k in ('consensus', 'export', 'turn') if ck[k])
+    exp_na = e.get('kind') in ('domestic', 'service')
     if block:
         g = 'X'
+    elif exp_na:
+        g = 'A' if ck['fin'] and hits == 2 else 'C'
     elif ck['fin'] and hits == 3:
         g = 'A'
     elif ck['fin'] and hits == 2:
@@ -2684,7 +2885,10 @@ def score_stage3(r, vacancy, krx_ok=True):
     else:
         g = 'C'
     r['grade'] = g
-    r['gradeText'] = {'A': '세 조건 모두 충족', 'B': '세 조건 중 2개 충족', 'C': '1개 이하 충족 또는 재무 미달', 'X': '제외: KRX 경고·관리종목'}[g] + ('' if krx_ok or block else ' (KRX 경고 미확인)')
+    if exp_na and g == 'A':
+        r['gradeText'] = '적용 조건 모두 충족 (2/2 · 수출 해당 없음)' + ('' if krx_ok else ' (KRX 경고 미확인)')
+    else:
+        r['gradeText'] = {'A': '세 조건 모두 충족', 'B': '세 조건 중 2개 충족', 'C': '1개 이하 충족 또는 재무 미달', 'X': '제외: KRX 경고·관리종목'}[g] + ('' if krx_ok or block else ' (KRX 경고 미확인)')
 
 
 def signed(x, d=1, unit='%'):
@@ -2773,10 +2977,13 @@ def stage3(ctx, P, rows, leaders, items, sdt):
         r['financials'] = f or {'year': None, 'op': None, 'ni': None, 'debtRatio': None, 'reserveRatio': None, 'ok': None, 'text': '재무 미확인', 'source': '네이버 증권 연간 재무'}
         r['export'] = map_export(r['_st'], r['sector'], items)
         score_stage3(r, r['status'] in ('turn', 'deep'), ctx.krx_ok and (r['disclosureOk'] or not ctx.krx_now_only))
+        r['state3'] = stage3_states(r)
     picks = sorted((r for r in rows if r['status'] in ('turn', 'deep')), key=lambda r: ('ABCX'.index(r['grade']), -r['score3'], r['code']))
     alt = [r for r in rows if r['status'] not in ('turn', 'deep') and r['checks3']['consensus'] and r['checks3']['fin'] and r['checks3']['noWarning'] is not False
            and (r['checks3']['export'] or r['export']['kind'] in ('domestic', 'service'))]
     alt = sorted(alt, key=lambda r: (-r['score3'], r['code']))[:15]
+    stage3_peers(picks)
+    stage3_peers(alt)
     show = picks + alt
 
     def rep(r):
@@ -2788,6 +2995,324 @@ def stage3(ctx, P, rows, leaders, items, sdt):
     for r in show:
         r['summary'] = summary3(r, by[r['sectorId']], r['checks3']['noWarning'] is not None)
     return [r['code'] for r in picks], [r['code'] for r in alt]
+
+
+# =====================================================================
+# 7판: 결측 구분, 조업일수, 시점, 테마 묶음, 업종 확산도
+# =====================================================================
+# --- 조업일수: 평일 1일, 토요일 0.5일, 일요일과 공휴일 0일. 관세청이 10일·20일 보도자료에 적는 조업일수와 같은 셈이다
+# 해마다 공휴일(대체공휴일, 선거일, 임시공휴일, 근로자의 날 포함)을 월일로 적는다. 표에 없는 해는 추정하지 않고 비운다
+CUSTOMS_OFF = {
+    2025: '0101 0127 0128 0129 0130 0301 0303 0501 0505 0506 0603 0606 0815 1003 1005 1006 1007 1008 1009 1225',
+    2026: '0101 0216 0217 0218 0301 0302 0501 0505 0524 0525 0603 0606 0717 0815 0817 0924 0925 0926 1003 1005 1009 1225',
+    2027: '0101 0206 0207 0208 0209 0301 0501 0503 0505 0513 0606 0717 0719 0815 0816 0914 0915 0916 1003 1004 1009 1011 1225 1227'}
+DAILY_WHY = {'noyoy': '전년 같은 기간 값이 없음', 'nocal': '조업일수 표에 없는 해', 'nodate': '기간을 읽지 못함'}
+
+
+def customs_days(ym, end=None):
+    """연월(202612)의 1일부터 end일까지(비우면 말일까지) 조업일수. 공휴일 표에 없는 해는 None."""
+    y, m = ym // 100, ym % 100
+    if y not in CUSTOMS_OFF:
+        return None
+    off, last = set(CUSTOMS_OFF[y].split()), (date(y + m // 12, m % 12 + 1, 1) - timedelta(days=1)).day
+    n = 0.0
+    for k in range(1, min(end or last, last) + 1):
+        w = date(y, m, k).weekday()
+        n += 0 if w == 6 or '{:02d}{:02d}'.format(m, k) in off else 0.5 if w == 5 else 1
+    return n
+
+
+def export_daily(x):
+    """수출 품목 하나의 하루 평균 기준 증감률 칸. 보도자료의 공식 조업일수(workDays)가 이미 있으면 그것을, 없으면 달력으로 센 값을 쓴다.
+
+    yoyDailyPct: 조업일수를 맞춘 전년 대비 %, workDays: {prev, now}, workSrc: official | calendar, dailyWhy: 비어 있으면 그 이유.
+    """
+    g = re.fullmatch(r'(\d{4})-(\d\d)(?:-(\d\d))?', str(x.get('asOf') or ''))
+    out = {'yoyDailyPct': None, 'workDays': None, 'workSrc': None, 'dailyWhy': None}
+    if not g:
+        return dict(out, dailyWhy='nodate')
+    ym, end = int(g.group(1) + g.group(2)), int(g.group(3) or 0)
+    whole = not end or (date(ym // 100, ym % 100, end) + timedelta(days=1)).day == 1      # 말일까지면 윤년의 2월도 말일끼리 견준다
+    w, src = x.get('workDays') if x.get('workSrc') != 'calendar' else None, 'official'
+    if not w:
+        a, b = [customs_days(k, None if whole else end) for k in (ym - 100, ym)]
+        w, src = {'prev': a, 'now': b} if a and b else None, 'calendar'
+    if not w:
+        return dict(out, dailyWhy='nocal')
+    out.update(workDays=w, workSrc=src)
+    if x.get('yoyPct') is None:
+        return dict(out, dailyWhy='noyoy')
+    return dict(out, yoyDailyPct=rnd(((1 + x['yoyPct'] / 100) * w['prev'] / w['now'] - 1) * 100, 1))
+
+
+def fill_daily_yoy(items):
+    """모든 수출 품목에 하루 평균 기준 증감률을 채운다. items를 고치고 돌려준다. '수출 증가' 판정은 지금처럼 원래 증감률로 한다."""
+    for k, x in items.items():
+        items[k] = dict(x, **export_daily(x))
+    return items
+
+
+# --- 3단계: 해당 없음, 미확인, 나빠짐을 나눠 적는다. 점수와 등급의 셈은 바꾸지 않는다
+STAGE3_FULL = {'consensus': 35, 'export': 25, 'turn': 20, 'fin': 20}
+EXP_TEXT = {'na': '해당 없음(통관 수출이 아닌 업종)', 'missing': '미확인', 'up': '증가', 'down': '감소'}
+CS_TEXT = {'missing': '미확인', 'up': '상향', 'flat': '변화 없음', 'down': '하향'}
+
+
+def stage3_states(r):
+    """3단계 기업 하나의 상태. 점수 0점이 '나쁨'인지 '모름'인지 '해당 없음'인지 가른다.
+
+    expState: na(내수·서비스 업종) | missing(품목을 못 정했거나 통계를 못 받음) | up | down(0% 포함)
+    csState: missing(추정치나 추이가 없음) | up | flat(엇갈림 포함) | down
+    weights: 항목마다 실제로 채점한 배점. gradedWeight: 그 합. gradedCount: [채점한 항목 수, 해당하는 항목 수]
+    peer: 같은 잣대로 견줄 수 있는 묶음. note: 등급 옆에 붙일 한 줄
+    """
+    c, e, fi = r['consensus'], r['export'], r['financials']
+    x = e.get('primary')
+    exp = 'na' if e.get('kind') in ('domestic', 'service') else 'missing' if not x or x.get('yoyPct') is None else 'up' if x['yoyPct'] > 0 else 'down'
+    cs = {'up': 'up', 'down': 'down', 'flat': 'flat', 'mixed': 'flat'}.get(c.get('status'), 'missing') if c.get('covered') else 'missing'
+    w = {'consensus': 0, 'export': 25 if exp in ('up', 'down') else 0, 'turn': 20 if r.get('status') in ('turn', 'deep') else 0, 'fin': 0}
+    if c.get('covered'):
+        p = next((v for v in c.get('fy') or [] if v.get('year') == c.get('primaryYear')), None) or {}
+        w['consensus'] = (14 if p.get('opRev3m') is not None or p.get('opRev3mNote') else 0) + (9 if p.get('opRev1m') is not None or p.get('opRev1mNote') else 0) \
+            + (6 if p.get('opYoY') is not None else 0) + (6 if (c.get('target') or {}).get('chg3m') is not None else 0)
+    w['fin'] = (8 if fi.get('op') is not None else 0) + (6 if fi.get('ni') is not None else 0) + (6 if r.get('sector') in FINANCIAL_SECTORS or fi.get('debtRatio') is not None else 0)
+    count = [cs != 'missing', exp in ('up', 'down'), fi.get('ok') is not None] + ([True] if w['turn'] else [])
+    lack = [n for n, bad in (('컨센서스', cs == 'missing'), ('수출', exp == 'missing'), ('재무', fi.get('ok') is None)) if bad]
+    note = ', '.join((['수출 해당 없음'] if exp == 'na' else []) + ([' · '.join(lack) + ' 미확인'] if lack else []))
+    return {'expState': exp, 'csState': cs, 'weights': w, 'gradedWeight': sum(w.values()), 'gradedCount': [sum(count), len(count) - (exp == 'na')],
+            'peer': ('c' if cs != 'missing' else '-') + {'na': 'n', 'missing': '-'}.get(exp, 'e'), 'missing': lack, 'note': note or None}
+
+
+PEER_TEXT = {'ce': '컨센서스와 수출을 모두 확인한 기업', 'cn': '컨센서스를 확인했고 수출은 해당 없는 기업', 'c-': '컨센서스만 확인한 기업', '-e': '수출만 확인한 기업', '-n': '수출이 해당 없고 컨센서스가 없는 기업', '--': '컨센서스와 수출을 모두 확인하지 못한 기업'}
+
+
+def stage3_peers(rows):
+    """목록 안에서 같은 잣대로 채점한 기업끼리의 점수 순위 [몇 위, 몇 곳 가운데]. 목록 순서와 등급은 그대로 둔다."""
+    for p in {r['state3']['peer'] for r in rows}:
+        v = [r for r in rows if r['state3']['peer'] == p]
+        for r in v:
+            r['state3']['peerRank'] = [1 + sum(1 for q in v if (q['score3'] or 0) > (r['score3'] or 0)), len(v)]
+
+
+# --- 시점: 국내 시세, 국내 수급, 미국, 수출이 서로 다른 날의 자료임을 나눠 적는다
+def asof_meta(d):
+    """화면 머리에 쓸 기준일 묶음. 이미 계산한 결과(d)만 읽는다. final이 False면 진행 중이거나 잠정치다."""
+    m, mood, ex = d.get('market') or {}, (d.get('rotation') or {}).get('mood') or {}, d.get('exports') or []
+    us = [x for x in m.get('us') or [] if x.get('date')]
+    out = {'kr': {'price': {'date': d.get('tradeDay'), 'final': not d.get('live')}, 'flow': {'date': d.get('flowDate'), 'final': True}, 'consensus': {'date': d.get('consensusAsOf'), 'final': True}},
+           'us': {'index': {'date': max(x['date'] for x in us), 'final': not any(x.get('live') for x in us)} if us else None, 'months': {}}, 'export': {}}
+    for k, v in (mood.get('months') or {}).items():
+        if v and v.get('rows'):
+            out['us']['months'][k] = {'date': v['date'], 'month': v['rows'][-1][0], 'final': not v.get('open')}
+    for k, pick in (('tenDay', lambda x: '잠정' in x['freq']), ('monthly', lambda x: '잠정' not in x['freq'])):
+        v = [x for x in ex if pick(x)]
+        if v:
+            new = max(v, key=lambda x: x['asOf'])
+            out['export'][k] = {'date': new['asOf'], 'period': new['period'], 'final': k == 'monthly', 'late': any(x.get('late') for x in v), 'mixed': len({x['period'] for x in v}) > 1}
+    return out
+
+
+# --- 실전 테마 16묶음: 네이버 테마 번호만으로 만든 이름표. 이름 조각이 맞지 않으면(번호가 다른 테마로 바뀌면) 그 테마를 뺀다
+THEME_GROUPS_16 = [
+    ('보안', [('55', '보안주(정보)')]), ('AI 소프트웨어', [('529', 'AI 챗봇'), ('276', '클라우드')]), ('의료 AI', [('543', '의료AI')]), ('로봇', [('505', '로봇'), ('587', '로봇')]),
+    ('화장품·미용', [('110', '화장품'), ('513', '미용')]), ('태양광·ESS', [('191', '태양광'), ('329', 'ESS')]), ('AI 전력', [('123', '전력설비'), ('178', '전선')]), ('반도체 소재·부품', [('14', '반도체 재료')]),
+    ('우주항공', [('200', '우주항공')]), ('방산', [('144', '방위산업')]), ('2차전지', [('64', '2차전지')]), ('원전', [('205', '원자력'), ('401', '원자력')]),
+    ('조선·기자재', [('30', '조선'), ('94', '조선기자재')]), ('반도체 기판·MLCC', [('608', '기판'), ('287', 'PCB'), ('405', 'MLCC')]), ('반도체 장비', [('12', '반도체 장비')]), ('HBM', [('536', 'HBM')])]
+# 업종의 성격을 말해 주지 않는 테마(지수·정책·자산·상장 시기·감염병·계절·행사). '이 섹터에 많은 테마'에서만 뺀다
+THEME_SKIP = {'615', '567', '571', '568', '111', '592', '31', '436', '447', '448', '452', '467', '468', '546', '108', '285', '16', '417', '76', '266', '19', '82', '421', '422', '290', '121', '398', '591', '400'}
+SECTOR_THEMES, THEME_SHARE = 3, 0.1      # 섹터마다 적는 테마 수, 섹터 기업의 이 비율(최소 3곳)은 속해 있어야 적는다
+
+
+def theme_groups(themes):
+    """[[묶음 이름, [테마 번호, …]], …]. 이미 있는 테마 줄을 묶기만 한다. 합집합 평균이나 기업 수를 새로 내지 않는다."""
+    name = {t['id']: t['name'] for t in themes}
+    return [[g, [i for i, key in v if key in name.get(i, '')]] for g, v in THEME_GROUPS_16]
+
+
+def sector_themes(market):
+    """{업종 id: [테마 번호 최대 3개]}. 섹터의 기업이 많이 속한 테마.
+
+    공개판이 이미 알려 주는 쌍(테마에서 기업이 많은 업종 셋, 그 업종 기업이 THEME_OPEN곳 이상)에서만 고른다.
+    고를 때만 소속 기업 수를 쓰고, 적는 순서는 이미 공개 중인 20일 등락률로 정해 어느 테마에 더 많은지는 알리지 않는다.
+    """
+    k20, pool = market['periods'].index(20), {}
+    at = market['universe']['cols'].index('ind')
+    for x in market['universe']['rows']:
+        pool[x[at]] = pool.get(x[at], 0) + 1
+    got = {}
+    for t in market['themes']:
+        for k, n, *_ in t.get('ic') or []:
+            if t['id'] not in THEME_SKIP and pool.get(k, 0) >= THEME_OPEN and n >= max(3, pool[k] * THEME_SHARE):
+                got.setdefault(k, []).append((-n, t['id'], t['r'][k20]))
+    out = {}
+    for k, v in got.items():
+        top = sorted(v)[:SECTOR_THEMES]
+        out[market['industries'][k]['id']] = [i for _, i, _ in sorted(top, key=lambda x: (x[2] is None, -rnd(x[2] or 0, 1), x[1]))]
+    return out
+
+
+def attach_themes(market, rotation):
+    """market.themeGroups와 추세 섹터의 themes를 붙인다. 통과 여부 같은 판정은 붙이지 않는다."""
+    market['themeGroups'] = theme_groups(market['themes'])
+    by = sector_themes(market)
+    for s in (rotation or {}).get('sectors') or []:
+        s['themes'] = by.get(s['id'], [])
+    return True
+
+
+# --- 업종 안의 확산도: 이미 받아 둔 일봉과 모든 기업 수급만 쓴다
+BREADTH_LINE, BREADTH_BACK, BREADTH_MIN = 60, 20, 10      # 평균선 길이, 견줄 과거(거래일), 이보다 적으면 화면에서 비율 없이 수만 적는다
+
+
+def over_ma(c, e, n=BREADTH_LINE):
+    """e번째 날 종가가 n일 평균선 위인가. 종가가 하루라도 비면(신규 상장, 거래정지) None."""
+    w = c[e - n + 1:e + 1] if e - n + 1 >= 0 else []
+    return w[-1] > mean(w) if len(w) == n and all(x and x > 0 for x in w) else None
+
+
+def middle(v):
+    v = sorted(v)
+    n = len(v)
+    return None if not n else v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2.0
+
+
+def sector_breadth(rows, closes, e, flow_rows=None):
+    """업종 하나. rows: 기업 코드, closes: {코드: 달력에 맞춘 종가}, e: 기준일 번호, flow_rows: 6판 flow['rows'].
+
+    above60: [60일선 위 기업, 유효 기업, 4주 전 위, 4주 전 유효], flowMed: 수급 채움의 가운데 값(0~100), flowPos5: [5일 외국인+기관 합계가 플러스인 기업, 유효 기업]
+    """
+    now, old = [[v for v in (over_ma(closes.get(c) or [], t) for c in rows) if v is not None] for t in (e, e - BREADTH_BACK)]
+    f = [dict(zip(FLOW_COLS, r)) for r in ((flow_rows or {}).get(c) for c in rows) if isinstance(r, list) and len(r) == len(FLOW_COLS)]
+    s5 = [x['f5'] + x['i5'] for x in f if x['f5'] is not None and x['i5'] is not None]
+    med = middle([x['fill'] for x in f])
+    return {'above60': [sum(now), len(now), sum(old), len(old)], 'flowMed': None if med is None else int(med + 0.5), 'flowPos5': [sum(1 for x in s5 if x > 0), len(s5)] if f else None}
+
+
+def attach_breadth(market, uni, cal, flow_date, flow):
+    """market.industries마다 확산도를 붙인다. 모든 기업 수급(flow)이 끝난 뒤에 부른다. 기준일은 수급 확정일이다."""
+    cols = market['universe']['cols']
+    at, e = cols.index('ind'), cal.index(flow_date)
+    closes, mem = {s['code']: s.get('uc') or [] for s in uni}, {}
+    for x in market['universe']['rows']:
+        mem.setdefault(x[at], []).append(x[0])
+    for k, x in enumerate(market['industries']):
+        x.update(sector_breadth(mem.get(k, []), closes, e, (flow or {}).get('rows')))
+    market['breadthAsOf'] = [dash(cal[e]), dash(cal[e - BREADTH_BACK]) if e >= BREADTH_BACK else None]
+    return True
+
+
+# --- 5일합식 오실레이터(준비만): 사전 등록 시험에서 추가 조건을 채우지 못해 어디에서도 부르지 않는다
+LOCAL_ONLY = ('osc5d',)      # 공개 사본에서 어디에 있든 지우는 칸
+
+
+def flow_osc_5d(days, flow, closes, shares, osc_pct):
+    """5일 순매수 금액 ÷ 그날 시가총액(%)에 MACD를 적용한 값. {fill, up, low} 또는 None. 이어진 80거래일이 없으면 None.
+
+    days: 수급 확정일로 끝나는 거래일, flow: {날짜: (외국인, 기관) 주식 수}, closes: {날짜: 종가}.
+    """
+    use = []
+    for d in reversed(days[-120:]):
+        if d not in (flow or {}) or not closes.get(d):
+            break
+        use.insert(0, d)
+    if not shares or shares <= 0 or len(use) < OSC_WINDOW + 20:
+        return None
+    amt = [sum(flow[d]) * closes[d] for d in use]
+    x = [sum(amt[i - 4:i + 1]) / (shares * closes[use[i]]) * 100 for i in range(4, len(use))]
+    macd = [a - b for a, b in zip(ema(x, OSC_PARAMS[0]), ema(x, OSC_PARAMS[1]))]
+    osc = [a - b for a, b in zip(macd, ema(macd, OSC_PARAMS[2]))]
+    w = osc[-OSC_WINDOW:]
+    return {'fill': int(round(pct_rank(w, w[-1]))), 'up': None if w[-1] == w[-2] else int(w[-1] > w[-2]), 'low': int(w[-1] < 0 and min(pct_rank(w, v) for v in w[-3:]) <= osc_pct)}
+
+
+def flow5_all(P, uni, market, old=None):
+    """5일합식 오실레이터를 모든 기업에 대해 계산(또는 같은 수급 기준일의 직전 값 재사용). 추가 네트워크 조회 0건."""
+    if not market:
+        return None
+    fdate = P['flowDate']
+    as_of = dash(fdate)
+    days = [d for d in P['cal'] if d <= fdate]
+    idx = {d: i for i, d in enumerate(P['cal'])}
+    tail = days[-120:]
+    prev = (old or {}).get('flow5') if isinstance(old, dict) else None
+    prev_rows = prev.get('rows') if isinstance(prev, dict) and prev.get('ver') == 1 and prev.get('asOf') == as_of and isinstance(prev.get('rows'), dict) else {}
+    by = {s['code']: s for s in uni}
+    rows = {}
+    for u in market['universe']['rows']:
+        c = u[0]
+        s = by.get(c)
+        if not s:
+            continue
+        fl = s.get('flow')
+        if fl:
+            uc = s.get('uc') or []
+            closes = {d: uc[idx[d]] for d in tail if idx[d] < len(uc) and uc[idx[d]]}
+            q = flow_osc_5d(days, fl, closes, s.get('shares'), P['osc_pct'])
+            if q:
+                rows[c] = [q['fill'], q['up'], q['low']]
+        elif c in prev_rows:
+            rows[c] = prev_rows[c]
+    return {'ver': 1, 'asOf': as_of, 'rows': rows}
+
+
+def public_flow5(flow5, universe_codes):
+    """5일합식 참고 게이지의 공개용 화이트리스트 투영: {ver:1, asOf, rows:{code:[fill,up,low]}}."""
+    if not isinstance(flow5, dict) or flow5.get('ver') != 1:
+        return None
+    as_of = flow5.get('asOf')
+    if not isinstance(as_of, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', as_of):
+        return None
+    src = flow5.get('rows')
+    if not isinstance(src, dict):
+        return None
+    uni = set(universe_codes)
+    rows = {}
+    for c, v in src.items():
+        if c in uni and isinstance(v, list) and len(v) == 3 and type(v[0]) is int and 0 <= v[0] <= 100 and v[1] in (None, 0, 1) and v[2] in (0, 1):
+            rows[c] = [v[0], v[1], v[2]]
+    return {'ver': 1, 'asOf': as_of, 'rows': rows}
+
+
+def strip_local_only(o):
+    """로컬 전용 칸을 깊이와 관계없이 지운다."""
+    if isinstance(o, dict):
+        for k in LOCAL_ONLY:
+            o.pop(k, None)
+        for v in o.values():
+            strip_local_only(v)
+    elif isinstance(o, list):
+        for v in o:
+            strip_local_only(v)
+    return o
+
+
+def v7_problem(d):
+    """7판에서 더한 칸의 모양이 약속과 다르면 그 이유 한 줄. 없거나 멀쩡하면 None(build_site.problems에서 쓴다)."""
+    def pair(v, n):
+        return isinstance(v, list) and len(v) == n and all(type(x) is int and x >= 0 for x in v) and all(a <= b for a, b in zip(v[::2], v[1::2]))
+    m = d.get('market') or {}
+    ids = {t['id'] for t in (m.get('themes') or []) if isinstance(t, dict) and 'id' in t}
+    for x in m.get('industries') or []:
+        if isinstance(x, dict) and 'above60' in x and not (pair(x['above60'], 4) and (x['flowMed'] is None or type(x['flowMed']) is int and 0 <= x['flowMed'] <= 100) and (x['flowPos5'] is None or pair(x['flowPos5'], 2)) and x['above60'][1] <= x['n']):
+            return '업종 확산도({})'.format(x['name'])
+    for g in m.get('themeGroups') or []:
+        if not (isinstance(g, (list, tuple)) and len(g) == 2 and isinstance(g[0], str) and set(g[1]) <= ids):
+            return '테마 묶음'
+    for s in (d.get('rotation') or {}).get('sectors') or []:
+        if isinstance(s, dict) and 'themes' in s and not (len(s['themes']) <= SECTOR_THEMES and set(s['themes']) <= ids):
+            return '섹터 테마({})'.format(s['id'])
+    for r in d.get('stocks') or []:
+        s = r.get('state3') if isinstance(r, dict) else None
+        if s and (s['expState'] not in EXP_TEXT or s['csState'] not in CS_TEXT or any((r['points'].get(k) or 0) > w + 1e-9 for k, w in s['weights'].items())):
+            return '3단계 상태({})'.format(r['code'])
+    f5 = d.get('flow5')
+    if f5 is not None:
+        if not (isinstance(f5, dict) and f5.get('ver') == 1 and isinstance(f5.get('asOf'), str) and isinstance(f5.get('rows'), dict)):
+            return '5일합 수급 형식'
+        for c, v in f5['rows'].items():
+            if not (isinstance(v, list) and len(v) == 3 and type(v[0]) is int and 0 <= v[0] <= 100 and v[1] in (None, 0, 1) and v[2] in (0, 1)):
+                return '5일합 수급 행({})'.format(c)
+    return None
 
 
 # =====================================================================
@@ -2864,7 +3389,7 @@ def setup_market(ctx, P):
     if len(k) < 130:
         raise ScanError('KOSPI 지수 이력을 받지 못했습니다(받은 일수 {})'.format(len(k)))
     cal = sorted(k)
-    P['cal'] = cal
+    P['cal'], P['today'] = cal, ymd(n)      # 자정을 넘겨 계산해도 시작한 날을 기준으로 삼는다
     live = cal[-1] == ymd(n) and 900 <= hm < 1540   # 15:40부터 네이버 실시간 값이 NXT 가격으로 바뀐다
     P['live'] = live
     P['todayFlowOk'] = hm >= FLOW_FINAL_HM      # 당일 수급은 저녁에 확정된 뒤에만 쓴다
@@ -2906,6 +3431,7 @@ def export_and_pick(ctx, P, secs, rows1, rows2, leaders, out_dir, early):
             traceback.print_exc()
             ctx.warn('관세청 {} 수출 통계 해석 실패({})'.format(name, type(ex).__name__))
     reuse_exports(ctx, items, read_json(os.path.join(out_dir, 'dashboard_data.json')))
+    fill_daily_yoy(items)
     names = {s['code']: s['name'] for x in secs for s in x['stocks']}
     for code, (nm, _) in STOCK_EXPORT.items():
         if code in names and names[code] != nm:
@@ -2938,10 +3464,11 @@ def run_stages(ctx, P, live, out_dir, early):
         raise ScanError('주도업종을 정하지 못했습니다')
     ctx.progress(2, 47, '주도업종 {}개 확정, 구성종목 수급 분석'.format(len(leaders)))
     rows2, exc2 = stage2(ctx, P, leaders, by, warns, live)
-    rotation = extra('로테이션 계산', rotation_view, ctx, P, rows1, by, warns, live, (read_json(os.path.join(out_dir, 'dashboard_data.json')) or {}).get('rotation'), screen='로테이션')
+    old = read_json(os.path.join(out_dir, 'dashboard_data.json')) or {}
+    rotation = extra('로테이션 계산', rotation_view, ctx, P, rows1, by, warns, live, old.get('rotation'), screen='로테이션')
 
     def market_part():
-        full = repair_universe(ctx, uni, P['cal'], live)
+        full = P['full'] = repair_universe(ctx, uni, P['cal'], live)
         extra('통합 투자 시세 조회', board_load, ctx, P, full, live, screen='통합 투자')
         if 'bars' in P:
             P['board'] = extra('통합 투자 계산', board_view, ctx, P, secs, full, warns, live, screen='통합 투자')
@@ -2952,6 +3479,12 @@ def run_stages(ctx, P, live, out_dir, early):
         if job and not job.done():
             ctx.progress(3, 98, '시장 상황·테마 집계')
         market = job.result() if job else None
+    stats, failed = {k: dict(v) for k, v in ctx.stats.items()}, list(ctx.failed)      # 뒤따르는 수급 조회가 막혀도 시세와 선별 결과는 그대로 올라가게, 성적은 여기까지만 센다
+    flow = extra('모든 기업 수급 계산', flow_all, ctx, P, P['full'], market, old, screen='수급 오실레이터') if market else None
+    flow5 = extra('5일합 수급 계산', flow5_all, P, P['full'], market, old, screen='5일합 수급') if market else None
+    if market:
+        extra('업종 확산도 계산', attach_breadth, market, P['full'], P['cal'], P['flowDate'], flow, screen='업종 확산도')
+        extra('테마 묶음 정리', attach_themes, market, rotation, screen='테마 묶음')
     x = P['xchk']
     if x['mismatch']:
         ctx.warn('정규장 종가 대조: {}종목 중 {}종목에서 야후와 네이버 전일 기준가가 0.5% 넘게 다릅니다({})'.format(
@@ -2960,7 +3493,7 @@ def run_stages(ctx, P, live, out_dir, early):
     nv = sum(1 for s in by.values() for m in s['stocks'] if m.get('priceSrc') == 'naver' and m['code'] in used)
     if nv:
         ctx.warn('{}종목은 야후 일봉이 비거나 틀려 네이버 일봉으로 보완했습니다(2026-09-14 이후 종가에 NXT 가격이 섞일 수 있음)'.format(nv))
-    req, bad = sum(s['requests'] for s in ctx.stats.values()), sum(s['failures'] for s in ctx.stats.values())
+    req, bad = sum(s['requests'] for s in stats.values()), sum(s['failures'] for s in stats.values())
     if bad:
         ctx.warn('조회 {}건 중 {}건 실패. 해당 항목은 "-"로 표시됩니다'.format(req, bad))
     cov = sum(1 for r in rows2 if r['consensus'].get('covered'))
@@ -2969,7 +3502,7 @@ def run_stages(ctx, P, live, out_dir, early):
     gaps = find_gaps(n, cal[-1], P['flowDate'], rows2, len((market or {}).get('themes') or []), P.get('oldQuotes', 0), P.get('newQuotes', 0))
     if nv > len(used) * 0.3:
         gaps.append('야후 시세를 받지 못해 {}종목 중 {}종목은 네이버 종가로 계산했습니다. 네이버 종가에는 시간외 거래(NXT) 가격이 섞일 수 있습니다.'.format(len(used), nv))
-    gaps += P.get('boardGaps', [])
+    gaps += P.get('boardGaps', []) + flow_gap(flow)
     data = {
         'schemaVersion': SCHEMA_VERSION, 'krxOk': ctx.krx_ok, 'generatedAtKst': n.strftime('%Y-%m-%d %H:%M:%S'), 'elapsedSec': rnd(time.time() - ctx.t0, 1),
         'tradeDay': dash(cal[-1]), 'nextTradeDay': dash(next_trade_day(cal[-1])), 'live': live, 'session': '장중(현재가 기준)' if live else '정규장 종가 기준', 'flowDate': dash(P['flowDate']), 'consensusAsOf': P['consensusAsOf'],
@@ -2983,10 +3516,10 @@ def run_stages(ctx, P, live, out_dir, early):
                    'turn': sum(1 for r in rows2 if r['status'] == 'turn'), 'deep': sum(1 for r in rows2 if r['status'] == 'deep'),
                    'gradeA': sum(1 for r in rows2 if r.get('grade') == 'A'), 'gradeB': sum(1 for r in rows2 if r.get('grade') == 'B'), 'consensusCovered': cov},
         'rsDates': [dash(d) for d in cal[-61:]], 'oscDates': [dash(d) for d in P['flowDays'][-SERIES_DAYS:]], 'histDates': [dash(d) for d in cal[-HIST_DAYS - 1:]],
-        'rotation': rotation, 'board': P.get('board'), 'market': market, 'sectors': rows1, 'excludedSectors': exc1, 'stocks': rows2, 'excludedStocks': exc2, 'picks': picks, 'alternates': alts,
+        'rotation': rotation, 'board': P.get('board'), 'market': market, 'flow': flow, 'flow5': flow5, 'sectors': rows1, 'excludedSectors': exc1, 'stocks': rows2, 'excludedStocks': exc2, 'picks': picks, 'alternates': alts,
         'exports': sorted(items.values(), key=lambda v: (v['freq'] == '월간 통계', -(v['yoyPct'] if v['yoyPct'] is not None else -1e9))),
         'priceCheck': {'checked': x['checked'], 'mismatched': len(x['mismatch']), 'samples': x['mismatch'][:10]},
-        'fetch': {'requests': req, 'failures': bad, 'byHost': ctx.stats, 'failedSamples': ctx.failed[:30]},
+        'fetch': {'requests': req, 'failures': bad, 'byHost': stats, 'failedSamples': failed[:30]},
         'warnings': ctx.warnings, 'gaps': gaps, 'oscCheck': read_json(os.path.join(out_dir, 'osc_check.json')),
         'sources': [
             {'what': '업종 분류·구성종목·관리종목·재무·공시·리포트', 'name': '네이버 증권', 'url': 'https://finance.naver.com/sise/sise_group.naver?type=upjong'},
@@ -2998,6 +3531,7 @@ def run_stages(ctx, P, live, out_dir, early):
             {'what': '수출', 'name': '관세청 수출입무역통계', 'url': 'https://www.tradedata.go.kr'},
             {'what': '투자주의·경고·위험', 'name': ctx.krx_src, 'url': 'https://kind.krx.co.kr' if ctx.krx_src.startswith('KRX') else 'https://stock.naver.com/market/stock/kr/management/investmentAlert'}],
         'disclaimer': '공개 데이터 기반 정량 스크리닝 도구이며 매수 추천이 아닙니다.'}
+    data['asOf'] = extra('기준일 정리', asof_meta, data, screen='기준일')
     return data
 
 
@@ -3047,9 +3581,11 @@ def public_copy(data):
             # 종목이 많은 업종 셋의 이름만 둔다. 후보가 적은 업종은 이름만으로도 소속이 좁혀지므로 뺀다
             t.update(n=len(mem) if big else None, up=t.get('up') if big else [None] * len(rk), r=[rnd(x, 1) for x in t.get('r', [])], ind=sorted(k for k, n, *_ in ic if n > 1 and pool.count(k) >= THEME_OPEN))
         m['index'] = {k: rebase(v, 1) for k, v in (m.get('index') or {}).items()}
+    d['flow'] = public_flow_all(d.get('flow'), [x[0] for x in m['universe']['rows']]) if m else None
+    d['flow5'] = public_flow5(d.get('flow5'), [x[0] for x in m['universe']['rows']]) if m else None
     d['fetch'] = {k: d['fetch'][k] for k in ('requests', 'failures')}
     d['priceCheck'].pop('samples', None)
-    return d
+    return strip_local_only(d)
 
 
 def read_json(path):
@@ -3964,6 +4500,260 @@ def self_test():
             self.assertEqual((y['day'], y['limit'], y['close']), (dash(cal[-2]), ['A'], []))           # 아침에는 전 거래일 목록. 투자경고는 뺀다
             self.assertEqual((z['day'], z['open'], sorted(z['close'])), (dash(cal[-1]), True, ['A', 'B']))      # 마감 무렵에는 오늘 목록
 
+        def test_flow_features(self):
+            days = list(range(20260301, 20260331)) + list(range(20260401, 20260431)) + list(range(20260501, 20260531)) + list(range(20260601, 20260641))      # 130일
+            f = {d: (1000.0 * math.sin(i / 5.0), 300.0 * math.cos(i / 3.0)) for i, d in enumerate(days)}
+            run = lambda flow, **k: flow_features(days, flow, k.pop('shares', 1e6), 25, **k)
+            q = run(f)
+            use = days[-120:]                                            # 131일째보다 앞은 쓰지 않는다
+            a = [sum(f[d]) / 1e6 * 100 for d in use]
+            o = flow_oscillator(a)[2]
+            c = classify_osc(o, a, 25)
+            self.assertEqual((q['why'], q['n'], q['fill'], q['pct'], q['p3'], q['st']), (None, 120, int(round(c['pct'])), rnd(c['pct'], 1), rnd(c['pct3'], 1), FLOW_ST[c['status']]))
+            self.assertEqual((q['up'], q['run'], q['runI'], len(q['osc']), q['max']), (int(o[-1] > o[-2]), streak(a[-20:]), streak([f[d][1] for d in use[-20:]]), 60, rnd(max(map(abs, o[-60:])), 5)))
+            self.assertEqual((q['f5'], q['i20']), (rnd(sum(f[d][0] for d in days[-5:]) / 1e4, 3) + 0.0, rnd(sum(f[d][1] for d in days[-20:]) / 1e4, 3) + 0.0))
+            self.assertEqual(q['show'], o[-60:])
+            # 빠진 날을 0으로 채우지 않는다: 그 뒤로 이어진 날만 쓴다
+            self.assertEqual(run({d: v for d, v in f.items() if d != days[-100]})['n'], 99)
+            g = run({d: v for d, v in f.items() if d != days[-81]})
+            self.assertEqual((g['why'], g['n'], g['osc'].count('.'), g['osc'][:39]), (None, 80, 39, '.' * 39))                   # 80일이면 끝의 21칸만 그린다
+            self.assertEqual(run({d: f[d] for d in days[-119:]})['osc'].count('.'), 0)
+            self.assertEqual(run({d: v for d, v in f.items() if d != days[-80]})['why'], ['gap', 79])
+            self.assertEqual(run({d: f[d] for d in days[-79:]})['why'], ['short', 79])
+            self.assertEqual(run({d: f[d] for d in days[:-1]})['why'], ['date', dash(days[-2])])
+            x = run({d: f[d] for d in days[-60:]}, error=True)
+            self.assertEqual((x['why'], x['st'], x['osc'], x['f5'] is None), (['fetch'], None, None, False))                     # 한 쪽만 받은 것을 신규 상장으로 적지 않는다
+            self.assertEqual([run({})['why'], run({}, error=True)['why'], run(f, shares=0)['why'], run(None)['why']], [['nodata'], ['fetch'], ['nodata'], ['nodata']])
+            self.assertEqual([run(f, stopped=True)['why'], run({}, stopped=True, error=True)['why'], run(f, stopped=True, shares=0)['why']], [['halt']] * 3)      # 거래정지가 맨 앞이다
+            h = run({d: v for d, v in f.items() if d != days[-3]})
+            self.assertEqual((h['f5'], h['f20'], h['run'], h['why']), (None, None, None, ['gap', 2]))
+            self.assertIsNone(run({d: (5.0, -5.0) for d in days})['up'])
+            self.assertEqual(run({d: (5.0, -5.0) for d in days})['osc'], '3' * 60)
+
+        def test_flow_states(self):
+            days = list(range(1, 121))
+
+            def st(tail):
+                v = [(10.0, 10.0)] * (120 - len(tail)) + [(x / 2, x / 2) for x in tail]
+                q = flow_features(days, dict(zip(days, v)), 1e6, 25)
+                return q['st'], q['rsn'], q['flip']
+            self.assertEqual(st([-100.0] * 8), (2, 4, 0))                                     # 계속 팔기만 한다
+            self.assertEqual(st([-100.0] * 8 + [200.0]), (3, 3, 1))                           # 돌아서면서 순매수로 바뀌었다
+            self.assertEqual(st([-100.0] * 12 + [-10.0])[:2], (3, 1))                         # 덜 팔기만 해도 오실레이터는 오른다
+            self.assertEqual(st([100.0] * 8)[:2], (0, 6))
+            self.assertEqual(FLOW_COLS[3], 'st')
+
+        def test_osc_text(self):
+            mx, t = osc_text([None, 1.0, -1.0, 0.0, 1e-9, -1e-9, 0.5])
+            self.assertEqual((mx, len(t), t[:53], t[-7:]), (1.0, 60, '.' * 53, '.wA342' + OSC_CHARS[29 + 14]))      # 0이 아닌 값은 0으로 뭉개지 않는다
+            self.assertEqual((len(OSC_CHARS), len(set(OSC_CHARS)), OSC_CHARS[29], OSC_MISS in OSC_CHARS), (59, 59, '3', False))
+            self.assertEqual(json.dumps(OSC_CHARS + OSC_MISS), '"{}"'.format(OSC_CHARS + OSC_MISS))
+            self.assertFalse(set('"\\<>&\'` ') & set(OSC_CHARS + OSC_MISS))
+            self.assertEqual(osc_text([0.0] * 60), (0.0, '3' * 60))
+            v = [math.sin(i) * 0.037 for i in range(1, 61)]
+            m, s = osc_text(v)
+            back = [(OSC_CHARS.index(ch) - 29) / 29 * m for ch in s]
+            self.assertTrue(all(abs(x - y) <= m / 29 and x * y > 0 for x, y in zip(v, back)))
+
+        def test_load_flows(self):
+            every = [ymd(datetime(2026, 1, 1) + timedelta(days=i)) for i in range(400)]
+
+            class C:
+                def __init__(self, give):
+                    self.give, self.urls = give, []
+
+                def fetch_json(self, u, label=''):
+                    self.urls.append(u)
+                    cur = int(u.split('bizdate=')[1]) if 'bizdate' in u else 99999999
+                    return self.give(cur, len(self.urls))
+            row = lambda d: {'bizdate': str(d), 'foreignerPureBuyQuant': '+1,000', 'organPureBuyQuant': '-20'}
+            page = lambda days: lambda cur, n: [row(d) for d in reversed([d for d in days if d < cur][-60:])]
+            s, c = {'code': 'A', 'name': 'A'}, C(page(every[:201]))
+            load_flows(c, s, 2, False, every[200])                       # 장중: 확정되지 않은 오늘(every[200])을 건너뛰고 120일을 채운다
+            self.assertEqual((len(s['flow']), max(s['flow']), s['flowPages'], s['flowFail']), (120, every[199], 2, False))
+            self.assertEqual([u.split('&bizdate=')[1] for u in c.urls], [str(every[200]), str(every[140])])
+            s, c = {'code': 'A', 'name': 'A'}, C(page(every[:201]))
+            load_flows(c, s, 1, True, every[200])
+            self.assertEqual((max(s['flow']), 'bizdate' in c.urls[0], s['flow'][every[200]]), (every[200], False, (1000.0, -20.0)))
+            # 짧은 이력은 한 번만 묻는다
+            s, c = {'code': 'A', 'name': 'A'}, C(page(every[:41]))
+            load_flows(c, s, 1, False, every[200])
+            load_flows(c, s, 2, False, every[200])
+            self.assertEqual((len(s['flow']), len(c.urls), s['flowPages'], s['flowExhausted'], s['flowAsk']), (41, 1, 1, True, 1))
+            # 목록이 아닌 응답은 실패로 남고, 다시 받으면 풀린다
+            for junk in ({}, None, {'error': 1}, [{'x': 1}]):
+                s, c = {'code': 'A', 'name': 'A'}, C(lambda cur, n, j=junk: j)
+                load_flows(c, s, 2, False, every[200])
+                self.assertEqual((s['flowFail'], s['flowPages'], len(c.urls), s['flow']), (True, 0, 1, {}))
+                c.give = page(every[:201])
+                load_flows(c, s, 2, False, every[200])
+                self.assertEqual((s['flowFail'], s['flowPages'], len(s['flow'])), (False, 2, 120))
+            s, c = {'code': 'A', 'name': 'A'}, C(lambda cur, n: page(every[:201])(cur, n) if n == 1 else None)
+            load_flows(c, s, 2, False, every[200])
+            self.assertEqual((s['flowFail'], s['flowPages'], len(s['flow'])), (True, 1, 60))
+            # 같은 쪽만 되풀이해 주면 멈춘다
+            s, c = {'code': 'A', 'name': 'A'}, C(lambda cur, n: [row(d) for d in every[100:160]])
+            load_flows(c, s, 5, False, every[200])
+            self.assertEqual((len(c.urls), s['flowExhausted'], len(s['flow'])), (2, True, 60))
+            s, c = {'code': 'A', 'name': 'A'}, C(lambda cur, n: [])
+            load_flows(c, s, 2, False, every[200])
+            self.assertEqual((s['flowFail'], s['flow'], len(c.urls)), (False, {}, 1))      # 기록이 없는 것은 실패가 아니다
+            # 값이 빈 날이 쪽의 끝에 있어도 다음 쪽은 원본의 가장 이른 날짜부터 묻는다
+            s, c = {'code': 'A', 'name': 'A'}, C(lambda cur, n: [dict(x, organPureBuyQuant=None) if x['bizdate'] == str(every[140]) else x for x in page(every[:201])(cur, n)])
+            load_flows(c, s, 2, False, every[200])
+            self.assertEqual((c.urls[1].split('&bizdate=')[1], every[140] in s['flow'], len(s['flow'])), (str(every[140]), False, 119))
+
+        def flow_world(self, n=40):
+            """모든 기업 수급을 시험할 작은 시장: (ctx, P, 기업, 시장 표)."""
+            cal = [ymd(datetime(2026, 7, 1) + timedelta(days=i)) for i in range(130)]
+            code = '{:05d}0'.format
+
+            class C:
+                row, asked, bad = {}, [], set()
+                lock = threading.Lock()
+
+                def fetch_json(self, u, label=''):
+                    c, cur = u.split('/stock/')[1][:6], int(u.split('bizdate=')[1])
+                    with self.lock:
+                        self.asked.append(c)
+                        if c in self.bad:
+                            self.row[urllib.parse.urlsplit(u).netloc] = self.row.get(urllib.parse.urlsplit(u).netloc, 0) + 1
+                            return None
+                        self.row = {}
+                    return [{'bizdate': str(d), 'foreignerPureBuyQuant': (d * int(c[:5]) % 97) - 48, 'organPureBuyQuant': d * 7 % 31 - 15} for d in reversed([x for x in cal if x < cur and (c != code(3) or x >= cal[90])][-60:])]
+
+                def pmap(self, fn, items, *a):
+                    return [fn(x) for x in items]
+            uni = [{'code': code(i), 'name': 'n', 'cap': 1000.0 - i, 'shares': 1e4, 'halt': i == 1, 'uc': [100.0] * 129 + [120.0]} for i in range(n)]
+            P = {'cal': cal, 'flowDays': cal[:-1], 'flowDate': cal[-2], 'today': cal[-1], 'todayFlowOk': False, 'osc_pct': 25.0, 'stop': {code(2)}}
+            C.row, C.asked, C.bad = {}, [], set()
+            return C(), P, uni, {'universe': {'cols': UNI_COLS, 'rows': [[s['code']] + [None] * 14 for s in uni]}}
+
+        def test_flow_all(self):
+            c, P, uni, m = self.flow_world()
+            one = flow_all(c, P, uni, m)
+            codes = [s['code'] for s in uni]
+            self.assertIsNone(flow_problem(one, codes))
+            self.assertEqual((one['rows'][codes[1]], one['rows'][codes[2]], one['rows'][codes[3]]), (['halt'], ['halt'], ['short', 39]))      # 업종 목록 뒤에 멈춘 기업도 정지로 적는다
+            self.assertEqual((one['asked'], one['missed'], one['reused'], codes[1] in c.asked), (37 * 2 + 1, 0, 0, False))
+            self.assertEqual(flow_counts(one)['byWhy'], {'halt': 2, 'short': 1})
+            k = dict(zip(FLOW_COLS, one['rows'][codes[5]]))
+            self.assertEqual((k['m120'], m['universe']['rows'][5][-2:]), (0, [flow_pct(P['flowDays'], uni[5]['flow'], 1e4, n) for n in (5, 20)]))      # 확정일 종가로 재므로 오늘 오른 것은 들어가지 않는다
+            self.assertEqual([m['universe']['rows'][i][-1] is None for i in (1, 3)], [True, False])      # 이력이 짧아도 20일 합계는 낸다
+            # 같은 기준일이면 이어 쓴다. 이유만 있던 기업은 다시 묻는다
+            old = json.loads(dump_json({'flow': public_flow_all(one, codes), 'market': m}))
+            c, P, uni, m2 = self.flow_world()
+            load_flows(c, uni[6], 1, False, P['today'])
+            c.asked.clear()
+            two = flow_all(c, P, uni, m2, old)
+            self.assertEqual((two['rows'], m2['universe']), (one['rows'], m['universe']))
+            self.assertEqual((two['reused'], two['asked'], set(c.asked)), (37, 1, {codes[3]}))
+            # 그 사이 값이 고쳐졌거나 기준일·기준이 바뀌었으면 새로 센다
+            c, P, uni, m2 = self.flow_world()
+            load_flows(c, uni[6], 1, False, P['today'])
+            uni[6]['flow'][P['flowDate']] = (999.0, 0.0)
+            self.assertEqual(flow_all(c, P, uni, m2, old)['reused'], 36)
+            for change in ({'osc_pct': 20.0}, {'flowDate': P['cal'][-3], 'flowDays': P['cal'][:-2]}):
+                c, P, uni, m2 = self.flow_world()
+                self.assertEqual(flow_all(c, dict(P, **change), uni, m2, old)['reused'], 0)
+            broken = json.loads(dump_json(old))
+            broken['flow']['rows'][codes[7]][0] = 400
+            c, P, uni, m2 = self.flow_world()
+            self.assertEqual(flow_all(c, P, uni, m2, broken)['reused'], 36)                       # 깨진 줄은 이어 쓰지 않는다
+
+        def test_flow_all_failures(self):
+            c, P, uni, m = self.flow_world()
+            codes = [s['code'] for s in uni]
+            c.bad.add(codes[5])
+            f = flow_all(c, P, uni, m)
+            self.assertEqual((f['rows'][codes[5]], f['missed'], flow_gap(f), flow_problem(f, codes)), (['fetch'], 1, [], None))
+            # 사이트가 막히면 얼마 안 가 그만 묻는다
+            c, P, uni, m = self.flow_world()
+            c.bad.update(codes)
+            f = flow_all(c, P, uni, m)
+            self.assertEqual((len(c.asked), f['missed'], len(flow_gap(f)), flow_counts(f)['byWhy']), (FLOW_STOP, 38, 1, {'halt': 2, 'fetch': 38}))
+            # 시간이 다 되면 남은 기업은 이유만 적는다
+            c, P, uni, m = self.flow_world()
+            f = flow_all(c, P, uni, m, budget=-1)
+            self.assertEqual((c.asked, f['missed'], flow_problem(f, codes)), ([], 38, None))
+
+        def test_public_flow_all(self):
+            c, P, uni, m = self.flow_world()
+            f = flow_all(c, P, uni, m)
+            codes = [s['code'] for s in uni]
+            self.assertEqual(public_flow_all(f, codes), f)
+            self.assertNotIn('비밀', dump_json(public_flow_all(dict(f, note='비밀', raw=[1, 2]), codes)))
+            self.assertEqual(list(public_flow_all(f, codes[:5])['rows']), codes[:5])
+            good = f['rows'][codes[5]]
+            for bad in (good + [1], good[:-1] + ['<' * 60], good[:-1] + [good[-1][:-1]], [True] + good[1:], [101] + good[1:], good[:3] + [4] + good[4:], ['비밀'], ['halt', '비밀'], ['short', '41'], ['date', '어제'], [], None, 'halt', {'why': 1}):
+                x = dict(f, rows=dict(f['rows'], **{codes[5]: bad}))
+                self.assertNotIn(codes[5], public_flow_all(x, codes)['rows'])
+                self.assertIsNotNone(flow_problem(x, codes))
+            self.assertEqual([public_flow_all(x, codes) for x in (None, {}, dict(f, ver=2), dict(f, cols=f['cols'][:-1]), dict(f, asOf='비밀'), dict(f, asked='많이'))], [None] * 6)
+            self.assertEqual([bool(flow_problem(x, codes)) for x in (f, dict(f, x=1), dict(f, ver=9), dict(f, rows={}))], [False, True, True, True])
+
+        def test_stage2_uses_flow_features(self):
+            """2단계와 모든 기업 표가 같은 수를 낸다. 빠진 날이 있으면 둘 다 같은 이유로 뺀다."""
+            cal = [ymd(datetime(2026, 7, 1) + timedelta(days=i)) for i in range(130)]
+            P = {'cal': cal, 'flowDays': cal, 'flowDate': cal[-1], 'osc_pct': 25.0, 'min_cap': 1000.0, 'min_value': 20.0, 'todayFlowOk': True}
+
+            def st(c, **k):
+                return dict({'code': c, 'name': c, 'market': 'KOSPI', 'cap': 2000.0, 'shares': 1e5, 'halt': False, 'last': 10.0, 'stale': False, 'avgValue': 50.0, 'priceSrc': 'yahoo', 'pref': False, 'spac': False,
+                             'close': [10.0] * 130, 'closeBy': {d: 10.0 for d in cal}, 'flow': {d: (float(d * 13 % 101 - 50), float(d * 7 % 53 - 26)) for d in cal[-120:]}, 'flowPages': 2}, **k)
+            full = st('A')
+            v = [full, st('B', flow={d: x for d, x in full['flow'].items() if d != cal[-60]}), st('C', flow={d: x for d, x in full['flow'].items() if d != cal[-100]}), st('D', flowFail=True, flowPages=2, flow=dict(list(full['flow'].items())[-60:])), st('E', flow=dict(list(full['flow'].items())[:-1]))]
+
+            class C:
+                pmap = staticmethod(lambda fn, items, *a: [fn(x) for x in items])
+            rows, exc = stage2(C(), P, [{'id': 's', 'name': '가'}], {'s': {'eligible': v, 'stocks': v}}, {}, False)
+            self.assertEqual(sorted(r['code'] for r in rows), ['A', 'C'])
+            self.assertEqual([x['reason'] for x in exc], ['수급 기록이 빠진 날이 있어 이어진 날이 59일뿐(최소 80일 필요)', '수급 조회 실패', '수급 확정일이 {}로 기준일({})과 다름'.format(dash(cal[-2]), dash(cal[-1]))])
+            for r in rows:
+                x = next(s for s in v if s['code'] == r['code'])
+                q = flow_features(cal, x['flow'], x['shares'], 25.0)
+                self.assertEqual((FLOW_ST[r['status']], r['oscPct'], r['oscPct3'], r['oscZ'], r['rising'], r['flipDays'] or 0, r['streakForeign'], r['streakInst'], r['streakBoth']),
+                                 (q['st'], q['pct'], q['p3'], q['z'], q['up'] == 1, q['flip'], q['runF'], q['runI'], q['run']))
+                self.assertEqual((r['flow5Pct'], r['flow20Pct'], r['series']['osc'], len(r['series']['price'])), (rnd(sum(q['w5']), 3), rnd(sum(q['w20']), 3), [rnd(z, 4) for z in q['show']], 60))
+                self.assertEqual((company_row(P, x, 's', '가', [])['fill'], company_row(P, x, 's', '가', [])['series']['osc']), (q['fill'], r['series']['osc']))
+            self.assertEqual(next(r for r in rows if r['code'] == 'C')['series']['osc'][:20], [None] * 20)      # 이어진 99일 가운데 60일을 채운 날부터 그린다
+
+        def test_flow_step_is_isolated(self):
+            """모든 기업 수급 조회가 통째로 실패해도 앞 단계의 결과와 조회 성적은 그대로다."""
+            from concurrent.futures import Future
+            cal = [ymd(datetime(2026, 7, 1) + timedelta(days=i)) for i in range(130)]
+            g, early = globals(), {}
+            for k in ('warns', 'themes', 'flows', 'fx', 'us', 'hs', 'ten', 'wise'):
+                early[k] = Future()
+                early[k].set_result([])
+            lead = {'leader': True, 'members': [], 'rank': 1, 'id': '1', 'name': '가'}
+
+            def go(fail):
+                ctx = Ctx()
+                P = {'cal': cal, 'flowDate': cal[-1], 'flowDays': cal, 'consensusAsOf': None, 'weights': {}, 'mansfieldN': 1, 'bench': {}, 'xchk': {'checked': 0, 'mismatch': []}, 'todayFlowOk': True, **DEFAULTS}
+
+                def last(c, p, uni, market, old=None):
+                    for _ in range(50):
+                        c.count('m.stock.naver.com', False, '새 조회')
+                    if fail:
+                        raise RuntimeError('막힘')
+                    return {'asked': 100, 'missed': 50, 'rows': {}}
+                fake = {'load_industries': lambda c: [], 'load_universe': lambda *a: [{'code': 'x'}], 'match_warnings': lambda *a: {}, 'stage1': lambda *a: ([lead], [], {}), 'stage2': lambda *a: ([], []), 'rotation_view': lambda *a: None,
+                        'repair_universe': lambda *a: [{'code': 'x'}], 'board_load': lambda *a: None, 'market_view': lambda *a: {'themes': [0] * 300, 'universe': {'rows': []}}, 'export_and_pick': lambda *a: ({}, ['p'], []), 'flow_all': last}
+                keep = {k: g[k] for k in fake}
+                ctx.count('m.stock.naver.com', True)
+                g.update(fake)
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        return run_stages(ctx, P, False, '/없는 폴더', early), ctx
+                finally:
+                    g.update(keep)
+            for fail in (False, True):
+                d, ctx = go(fail)
+                self.assertEqual((d['fetch']['requests'], d['fetch']['failures'], d['fetch']['byHost'], d['fetch']['failedSamples']), (1, 0, {'m.stock.naver.com': {'requests': 1, 'failures': 0}}, []))
+                self.assertEqual((d['picks'], d['flow'] is None, any('50곳' in x for x in d['gaps'])), (['p'], fail, not fail))
+                self.assertEqual(any('RuntimeError' in w for w in d['warnings']), fail)
+                self.assertEqual(ctx.stats['m.stock.naver.com']['failures'], 50)
+
         def test_rank_order(self):
             self.assertEqual(rank_order([0.5, None, 2.0, -1.0]), [2, 4, 1, 3])
 
@@ -4234,10 +5024,11 @@ def self_test():
                  'series': {'price': [None, 200.0, 220.0], 'osc': [1, 2, 3]}, 'reports': [{'title': '리포트제목'}], 'summary': [{'text': '요약'}], 'points': {'consensus': 12.3, 'turn': None}, 'score3': 44.6}
             d = {'stocks': [r], 'market': {'universe': {'cols': cols, 'rows': uni}, 'periods': [1, 5, 20, 60], 'themes': [{'id': '1', 'name': 't', 'r': [5.51, 5.58], 'up': [90], 'm': list(range(12)), 'ic': [[0, 9, [-0.2], [0.3]], [1, 2, [0.1], [0.5]], [2, 1, [9.9], [9.9]]]},
                  {'id': '2', 'name': 's', 'r': [1.0], 'up': [33], 'm': [0, 1, 2], 'ic': [[0, 2, [1.0], [1.0]]]}], 'index': {'KOSPI': [4000.0, 4100.0]}},
+                 'flow': {'ver': FLOW_VER, 'asOf': '2026-12-30', 'oscPct': 25, 'need': FLOW_NEED, 'days': SERIES_DAYS, 'asked': 1, 'missed': 0, 'reused': 0, 'cols': FLOW_COLS, 'rows': {**{u[0]: ['halt'] for u in uni}, '999990': ['halt']}, 'raw': '원자료수급'},
                  'fetch': {'requests': 1, 'failures': 0, 'byHost': {'h': 1}, 'failedSamples': ['z']}, 'priceCheck': {'checked': 1, 'samples': []}, 'sources': []}
             o = public_copy(d)
             t = dump_json(o)
-            for bad in ('98765', '43210', '비밀증권', '리포트제목', '요약', '55555', '61.7', '900', '"brokers"', '"fy"', '"m":', 'byHost', 'samples'):
+            for bad in ('98765', '43210', '비밀증권', '리포트제목', '요약', '55555', '61.7', '900', '"brokers"', '"fy"', '"m":', 'byHost', 'samples', '원자료수급', '999990'):
                 self.assertNotIn(bad, t)
             x = o['stocks'][0]
             self.assertEqual((x['consensus']['status'], x['series']['price'], x['score3'], x['points']), ('up', [None, 100.0, 110.0], 45, {'consensus': 12, 'turn': None}))
@@ -4246,6 +5037,8 @@ def self_test():
             self.assertEqual(th, {'id': '1', 'name': 't', 'n': 12, 'up': [90], 'r': [5.5, 5.6], 'ind': [0]})      # 기업이 두 곳뿐인 업종은 이름도 싣지 않는다
             self.assertEqual([o['market']['themes'][1][k] for k in ('n', 'up', 'ind')], [None, [None] * 4, [0]])      # 작은 테마는 종목 수도 싣지 않는다
             self.assertEqual(o['market']['index'], {'KOSPI': [100.0, 102.5]})
+            self.assertEqual(len(o['flow']['rows']), 12)
+            self.assertEqual([public_copy(dict(d, flow=x))['flow'] for x in (None, {'ver': 0})], [None, None])
             self.assertIn('m', d['market']['themes'][0])      # 원본은 그대로 둔다
             self.assertEqual(d['stocks'][0]['series']['price'][1], 200.0)
 
@@ -4311,6 +5104,10 @@ def print_summary(d):
     print('\n기준: 거래일 {} ({}) / 수급 확정 {} / 컨센서스 {} / 수출 {} · 월간 {}'.format(d['tradeDay'], d['session'], d['flowDate'], d['consensusAsOf'], d['exportAsOf']['tenDay'], d['exportAsOf']['monthly']))
     print('업종 {}개 중 {}개 비교, 2단계 {}종목 분석(변곡 {}, 깊은 빈집 {}), 소요 {}초, 조회 {}건 중 실패 {}건'.format(
         c['industries'], c['sectorsCompared'], c['stage2Analyzed'], c['turn'], c['deep'], d['elapsedSec'], d['fetch']['requests'], d['fetch']['failures']))
+    if d.get('flow'):
+        k, f = flow_counts(d['flow']), d['flow']
+        print('모든 기업 수급: {}곳 중 {}곳 계산(변곡 {}, 깊은 빈집 {}, 과매도권 {}), 계산하지 못한 이유 {}, 새로 물은 횟수 {}, 받지 못한 곳 {}, 이어 쓴 곳 {}'.format(
+            k['total'], k['valid'], k['turn'], k['deep'], k['zone'], k['byWhy'], f['asked'], f['missed'], f['reused']))
     print('\n[1단계] 주도업종')
     for r in d['sectors']:
         if r['leader']:

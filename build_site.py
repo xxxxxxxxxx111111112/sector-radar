@@ -142,6 +142,16 @@ def problems(d, prev=None):
     n = len((d.get('market') or {}).get('themes') or [])
     if d.get('market') and n < sm.MIN_THEMES:
         out.append('테마가 {}개뿐입니다'.format(n))
+    if d.get('market') and d.get('flow') is not None:      # 수급 묶음이 통째로 없으면 화면이 예전 방식으로 보여 주므로 막지 않는다. 깨진 채로는 올리지 않는다
+        why = sm.flow_problem(d['flow'], [x[0] for x in ((d['market'].get('universe') or {}).get('rows')) or []])
+        if why:
+            out.append('모든 기업 수급: ' + why)
+        elif d['flow']['asOf'] != d.get('flowDate'):
+            out.append('모든 기업 수급의 기준일이 다릅니다({}, {})'.format(d['flow']['asOf'], d.get('flowDate')))
+    if hasattr(sm, 'v7_problem'):
+        why7 = sm.v7_problem(d)
+        if why7:
+            out.append('7판 자료: ' + why7)
     if prev and prev.get('schemaVersion') == d.get('schemaVersion'):
         for k, name in (('tradeDay', '시세 기준일'), ('flowDate', '수급 기준일')):
             if (d.get(k) or '') < (prev.get(k) or ''):
@@ -152,7 +162,10 @@ def problems(d, prev=None):
     return out
 
 
-def build(data, out, repo='', force=False, prev=None, sync=None):
+V7_AUX_FILES = ('links.json', 'calendar.json', 'disclosures.json', 'taiwan-monthly.json')
+
+
+def build(data, out, repo='', force=False, prev=None, sync=None, aux=''):
     bad = problems(data, prev)
     if bad and not force:
         raise SystemExit('사이트를 만들지 않았습니다: ' + ' / '.join(bad))
@@ -184,7 +197,16 @@ def build(data, out, repo='', force=False, prev=None, sync=None):
     for k, v in files.items():
         with open(os.path.join(out, k), 'wb') as f:
             f.write(v if isinstance(v, bytes) else v.encode('utf-8'))
-    return {k: len(v if isinstance(v, bytes) else v.encode('utf-8')) for k, v in files.items()}
+    sizes = {k: len(v if isinstance(v, bytes) else v.encode('utf-8')) for k, v in files.items()}
+    for name in V7_AUX_FILES:
+        for cand in [os.path.join(aux, name) if aux else '', os.path.join(HERE, name)]:
+            if cand and os.path.isfile(cand):
+                raw = open(cand, 'rb').read()
+                with open(os.path.join(out, name), 'wb') as f:
+                    f.write(raw)
+                sizes[name] = len(raw)
+                break
+    return sizes
 
 
 def self_test():
@@ -242,6 +264,15 @@ def self_test():
             self.assertEqual(problems(d, {'schemaVersion': -1, 'tradeDay': '2099-01-01'}), [])      # 형식이 바뀐 배포본과는 견주지 않는다
             p = dict(d, tradeDay='2027-01-05', flowDate='2027-01-04', market={'universe': {'rows': [0] * 2100}})
             self.assertEqual(len(problems(d, p)), 3)
+            # 모든 기업 수급: 없으면 지나가고, 있으면 시장 목록과 한 곳도 빠짐없이 맞아야 한다
+            ok = [42, 41.7, 38.3, 0, 1, 0, 6, -0.35, 3, 2, -3, 0.051, 0.123, 0.312, 0.441, None, 0.02145, '.' * 20 + 'A3w' * 13 + 'b']
+            f = {'ver': sm.FLOW_VER, 'asOf': '2026-12-30', 'oscPct': 25.0, 'need': sm.FLOW_NEED, 'days': sm.SERIES_DAYS, 'asked': 3, 'missed': 0, 'reused': 0, 'cols': list(sm.FLOW_COLS), 'rows': {'000010': ok, '0147B0': ['short', 41], '000030': ['halt']}}
+            e = dict(d, flow=f, market={'themes': [0] * 260, 'universe': {'rows': [['000010'], ['0147B0'], ['000030']]}})
+            self.assertEqual((problems(e), problems(dict(d, flow=None))), ([], []))
+            less = {k: v for k, v in f['rows'].items() if k != '000030'}
+            for bad in (dict(f, ver=2), dict(f, cols=f['cols'][1:]), dict(f, rows=less), dict(f, rows=dict(f['rows'], x=['halt'])), dict(f, rows=dict(less, **{'000030': ['왜']})), dict(f, rows=dict(less, **{'000030': ok[:-1]})),
+                        dict(f, rows=dict(less, **{'000030': ok[:-1] + ['<' * 60]})), dict(f, asOf='2026-12-29'), dict(f, extra=1), {}, []):
+                self.assertEqual(len(problems(dict(e, flow=bad))), 1, bad)
             d['market'] = {'themes': [0] * 9}
             d['fetch']['byHost'] = {CORE: {'requests': 100, 'failures': 9}}
             self.assertEqual(len(problems(d)), 2)
@@ -258,6 +289,7 @@ def main():
     p.add_argument('--out', default=os.path.join(HERE, 'site'))
     p.add_argument('--repo', default=os.environ.get('GITHUB_REPOSITORY', ''), help='소유자/저장소 이름')
     p.add_argument('--prev', default='', help='직전 배포본 data.json. 이보다 오래되거나 크게 줄었으면 만들지 않는다')
+    p.add_argument('--aux', default='', help='7판 보조 JSON(calendar/disclosures/taiwan-monthly/links) 폴더')
     p.add_argument('--force', action='store_true', help='자료가 부족해도 만든다(시험용)')
     p.add_argument('--trading-day', action='store_true')
     p.add_argument('--self-test', action='store_true')
@@ -274,7 +306,7 @@ def main():
     if not conf and os.path.exists(p):
         with open(p, encoding='utf-8-sig') as f:
             conf = f.read()
-    size = build(data, a.out, a.repo, a.force, sm.read_json(a.prev) if a.prev else None, sync_conf(conf))
+    size = build(data, a.out, a.repo, a.force, sm.read_json(a.prev) if a.prev else None, sync_conf(conf), a.aux)
     print('{} 계산분으로 사이트를 만들었습니다: {}'.format(data['generatedAtKst'], ', '.join('{} {:,}B'.format(k, v) for k, v in size.items())))
     return 0
 

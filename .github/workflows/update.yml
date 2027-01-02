@@ -1,4 +1,4 @@
-# 공개 사이트 갱신: 시험 → 계산 → 공개용 사본 만들기 → GitHub Pages 배포
+# 공개 사이트 갱신 (7판): 시험 → 계산 → 보조 JSON(공시·일정·대만월매출) → 사이트 빌드 → 보안·누출 게이트 → GitHub Pages 배포
 # 중간에 하나라도 실패하면 배포하지 않으므로 기존 화면이 그대로 남는다.
 name: 사이트 갱신
 
@@ -61,14 +61,21 @@ jobs:
         run: |
           python sector_muse.py --self-test
           python build_site.py --self-test
+          python dart_disclosures.py --self-test
+          python calendar_official.py --self-test
+          python taiwan_monthly.py --self-test
+          python leak_v7.py --self-test
 
-      # 관세청 통계를 못 받은 품목은 직전 배포본의 값을 기준 시점과 함께 그대로 쓴다
+      # 직전 배포본 받기 (수출 재사용 + 대만 월매출 캐시 폴백용)
       - name: 직전 배포본 받기
         if: steps.day.outputs.run == 'true'
         run: |
-          mkdir -p out && cp osc_check.json out/
-          curl -fsS --retry 2 --max-time 60 -o out/dashboard_data.json "https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/data.json" || echo "직전 배포본 없음"
+          mkdir -p out aux && cp osc_check.json out/
+          BASE="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
+          curl -fsS --retry 2 --max-time 60 -o out/dashboard_data.json "$BASE/data.json" || echo "직전 배포본 없음"
           cp out/dashboard_data.json prev.json || true
+          curl -fsS --retry 1 --max-time 30 -o aux/taiwan-monthly.json "$BASE/taiwan-monthly.json" || true
+          curl -fsS --retry 1 --max-time 30 -o aux/disclosures.json "$BASE/disclosures.json" || true
 
       - name: 계산
         if: steps.day.outputs.run == 'true'
@@ -77,11 +84,27 @@ jobs:
         run: |
           python sector_muse.py --mode scan --out-dir out || { sleep 60; python sector_muse.py --mode scan --out-dir out; }
 
+      - name: 보조 자료 수집 (공시·일정·대만월매출)
+        if: steps.day.outputs.run == 'true'
+        env:
+          OPENDART_API_KEY: ${{ secrets.OPENDART_API_KEY }} # 없어도 된다 (없으면 주요 기업 네이버 공시 자동 수집)
+        run: |
+          python calendar_official.py --out aux/calendar.json || true
+          python dart_disclosures.py --data out/dashboard_data.json --out aux/disclosures.json || echo "공시 갱신 실패 — 직전 파일 유지"
+          python taiwan_monthly.py --out aux/taiwan-monthly.json || echo "대만 월매출 갱신 실패 — 직전 파일 유지"
+
       - name: 사이트 만들기
         if: steps.day.outputs.run == 'true'
         env:
           SYNC_CONFIG: ${{ vars.SYNC_CONFIG }}     # 관심 목록 연동 설정. 없어도 된다
-        run: python build_site.py --data out/dashboard_data.json --out site --prev prev.json
+        run: python build_site.py --data out/dashboard_data.json --out site --prev prev.json --aux aux
+
+      - name: 보안·누출·예산 검증 (P0-3)
+        if: steps.day.outputs.run == 'true'
+        run: |
+          python leak_check.py out/dashboard_data.json site/data.json
+          python v7_engine_helpers.py --leak out/dashboard_data.json site/data.json
+          python leak_v7.py --site site
 
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: steps.day.outputs.run == 'true'
