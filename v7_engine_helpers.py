@@ -3,18 +3,19 @@
 """7판 엔진 모듈 (Claude Opus 5.6): 3단계 결측 구분, 조업일수 보정, 시점 메타, 테마 16묶음, 업종 60일선 확산도와 수급 요약.
 
   python -B -X utf8 v7_engine_helpers.py --self-test            # 단위 시험(test_v7_engine.py)
-  python -B -X utf8 v7_engine_helpers.py --patch IN.py OUT.py   # 6판 sector_muse.py에 합친 사본을 OUT.py로 쓴다(IN은 고치지 않는다)
+  python -B -X utf8 v7_engine_helpers.py --patch IN.py OUT.py   # 감사 수정이 끝난 6판 sector_muse.py에 합친 사본을 OUT.py로 쓴다(IN은 고치지 않는다)
   python -B -X utf8 v7_engine_helpers.py --leak LOCAL.json PUBLIC.json   # 공개본 누출 검사(tests/leak.py 뒤에 이어 부른다)
 
 'V7 시작'과 'V7 끝' 사이가 엔진에 그대로 들어가는 부분이다. 새 조회는 없고 표준 라이브러리만 쓴다.
 그 위의 몇 줄은 이 파일만 따로 돌릴 때 쓰는 엔진 함수의 사본이며, 시험에서 엔진 원본과 같은지 확인한다.
 """
+import hashlib
 import json
 import math
 import os
 import re
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 FINANCIAL_SECTORS = {'은행', '증권', '생명보험', '손해보험', '카드', '기타금융', '창업투자'}
 OSC_WINDOW, OSC_PARAMS, THEME_OPEN = 60, (12, 26, 9), 10
@@ -31,6 +32,16 @@ def rnd(x, d=2):
 
 def dash(n):
     return '{:04d}-{:02d}-{:02d}'.format(n // 10000, n // 100 % 100, n % 100) if n else None
+
+
+def real_date(v):
+    """'2026-12-30'처럼 적힌 실제 달력 날짜인가."""
+    if not isinstance(v, str) or not re.fullmatch('[0-9]{4}-[0-9]{2}-[0-9]{2}', v):
+        return False
+    try:
+        return bool(datetime(int(v[:4]), int(v[5:7]), int(v[8:])))
+    except ValueError:
+        return False
 
 
 def ema(v, n):
@@ -146,6 +157,14 @@ def stage3_peers(rows):
             r['state3']['peerRank'] = [1 + sum(1 for q in v if (q['score3'] or 0) > (r['score3'] or 0)), len(v)]
 
 
+def rank_peers(rows, picks, alts):
+    """목록에서 늦게 빠진 기업이 있어도 비교 순위가 남은 목록과 맞게 다시 낸다. rows: 2단계 기업, picks·alts: 종목 코드."""
+    by = {r['code']: r for r in rows if r.get('state3')}
+    for v in (picks, alts):
+        stage3_peers([by[c] for c in v if c in by])
+    return True
+
+
 # --- 시점: 국내 시세, 국내 수급, 미국, 수출이 서로 다른 날의 자료임을 나눠 적는다
 def asof_meta(d):
     """화면 머리에 쓸 기준일 묶음. 이미 계산한 결과(d)만 읽는다. final이 False면 진행 중이거나 잠정치다."""
@@ -162,6 +181,57 @@ def asof_meta(d):
             new = max(v, key=lambda x: x['asOf'])
             out['export'][k] = {'date': new['asOf'], 'period': new['period'], 'final': k == 'monthly', 'late': any(x.get('late') for x in v), 'mixed': len({x['period'] for x in v}) > 1}
     return out
+
+
+ASOF_MONTHS = ('TIP', 'QQQ')      # 시황에서 월봉을 보는 두 종목(mood_view)
+
+
+def strict_json(text):
+    """JSON을 읽되 한 묶음 안에 같은 이름이 두 번 있거나 NaN·Infinity가 있으면 ValueError. 기본 해석기는 앞의 값을 말없이 버려서, 읽은 뒤의 검사로는 파일에 적힌 것을 다 볼 수 없다."""
+    def once(pairs):
+        d = dict(pairs)
+        if len(d) != len(pairs):
+            raise ValueError('같은 이름의 칸이 두 번 있습니다')
+        return d
+
+    def number(x):
+        raise ValueError('JSON에 없는 수({})'.format(x))
+    return json.loads(text, object_pairs_hook=once, parse_constant=number)
+
+
+def same_json(a, b):
+    """자료형까지 같은가. 파이썬은 True와 1, 1과 1.0을 같다고 하므로 따로 견준다."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same_json(v, b[k]) for k, v in a.items())
+    return len(a) == len(b) and all(map(same_json, a, b)) if isinstance(a, list) else a == b
+
+
+def asof_source_problem(d):
+    """기준일 묶음의 바탕이 되는 본문의 날짜와 기간이 실제로 있는 것인가. 원본과 묶음이 함께 틀리면 둘을 견주는 것만으로는 잡지 못한다."""
+    m, mood = d.get('market') or {}, (d.get('rotation') or {}).get('mood') or {}
+    if type(d.get('live')) is not bool or not real_date(d.get('tradeDay')) or not real_date(d.get('flowDate')) or d.get('consensusAsOf') is not None and not real_date(d['consensusAsOf']):
+        return '국내 시세·수급·컨센서스 기준일'
+    if not all(real_date(x['date']) for x in m.get('us') or [] if x.get('date')):
+        return '미국 지수 날짜'
+    for k, v in (mood.get('months') or {}).items():
+        if k not in ASOF_MONTHS or v and v.get('rows') and not (real_date(v['date']) and v['rows'][-1][0] == v['date'][:7]):
+            return '월봉({})'.format(str(k)[:20])
+    for x in d.get('exports') or []:
+        day = x['asOf'] if '잠정' in x['freq'] else str(x['asOf']) + '-01'
+        if not real_date(day) or x['period'] != ('{} 1~{}일'.format(day[:7], int(day[8:])) if '잠정' in x['freq'] else x['asOf']):
+            return '수출 기간({})'.format(str(x['period'])[:20])
+    return None
+
+
+def asof_problem(a, d):
+    """기준일 묶음이 본문에서 다시 만든 것(asof_meta)과 내용과 자료형까지 모두 같은가. 다르면 그 이유 한 줄."""
+    try:
+        why, want = asof_source_problem(d), asof_meta(d)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as ex:
+        return '기준일 묶음을 본문에서 다시 만들 수 없음({})'.format(type(ex).__name__)
+    return '기준일의 바탕 자료가 약속과 다름: ' + why if why else None if same_json(a, want) else '기준일 묶음이 본문과 다름'
 
 
 # --- 실전 테마 16묶음: 네이버 테마 번호만으로 만든 이름표. 이름 조각이 맞지 않으면(번호가 다른 테마로 바뀌면) 그 테마를 뺀다
@@ -253,8 +323,8 @@ def attach_breadth(market, uni, cal, flow_date, flow):
     return True
 
 
-# --- 5일합식 오실레이터(준비만): 사전 등록 시험에서 추가 조건을 채우지 못해 어디에서도 부르지 않는다
-LOCAL_ONLY = ('osc5d',)      # 공개 사본에서 어디에 있든 지우는 칸
+# --- 5일합식 오실레이터: 사전 등록 시험에서 추가 조건을 채우지 못해 판정에는 쓰지 않고 종목 상세의 참고 게이지로만 보여 준다
+LOCAL_ONLY = ('osc5d', 'gaugeMarks')      # 공개 사본에서 어디에 있든 지우는 칸. gaugeMarks는 5일합을 낼 때 쓴 종가 이력의 식별값
 
 
 def flow_osc_5d(days, flow, closes, shares, osc_pct):
@@ -277,52 +347,94 @@ def flow_osc_5d(days, flow, closes, shares, osc_pct):
     return {'fill': int(round(pct_rank(w, w[-1]))), 'up': None if w[-1] == w[-2] else int(w[-1] > w[-2]), 'low': int(w[-1] < 0 and min(pct_rank(w, v) for v in w[-3:]) <= osc_pct)}
 
 
-def flow5_all(P, uni, market, old=None):
-    """5일합식 오실레이터를 모든 기업에 대해 계산(또는 같은 수급 기준일의 직전 값 재사용). 추가 네트워크 조회 0건."""
+FLOW5_KEYS = ('ver', 'asOf', 'rows')
+
+
+def gauge_closes(s, cal, end):
+    """5일합에 쓰는 종가 [(날짜, 종가)]. 확정일부터 거꾸로 하루도 비지 않은 날만 최대 120거래일. 80거래일이 이어지지 않으면 값을 낼 수 없으므로 빈 목록이다."""
+    c, e, out = s.get('uc') or [], cal.index(end), []
+    for i in range(e, max(-1, e - 120), -1):
+        if i >= len(c) or not c[i] or c[i] <= 0:
+            break
+        out.append((cal[i], c[i]))
+    return out[::-1] if len(out) >= OSC_WINDOW + 20 else []
+
+
+def close_mark(v):
+    """종가 이력의 식별값. 하루라도 값이 고쳐지거나 빠지면 달라진다. 로컬 결과에만 둔다(LOCAL_ONLY)."""
+    return hashlib.sha256(' '.join('{}:{:.4f}'.format(d, x) for d, x in v).encode()).hexdigest()[:16]
+
+
+def gauge_before(P, old):
+    """직전 결과에서 이어 쓸 수 있는 5일합 {코드: (줄, 종가 식별값)}. 기준일이나 과매도 기준이 다르거나 식별값이 없으면 넣지 않는다.
+
+    공개본에는 식별값이 없으므로, 공개본을 직전 결과로 쓰는 깃허브 실행에서는 늘 비어 있고 그때는 원자료를 다시 받아 계산한다.
+    """
+    old = old if isinstance(old, dict) else {}
+    f, was, marks = old.get('flow5'), old.get('flow'), (old.get('market') or {}).get('gaugeMarks')
+    if not (isinstance(f, dict) and f.get('ver') == 1 and f.get('asOf') == dash(P['flowDate']) and isinstance(f.get('rows'), dict) and isinstance(was, dict) and was.get('oscPct') == P['osc_pct'] and isinstance(marks, dict)):
+        return {}
+    return {c: (v, marks[c]) for c, v in f['rows'].items() if c in marks and flow5_row_ok(v)}
+
+
+def flow5_all(P, uni, market, old=None, flow=None):
+    """5일합식 오실레이터를 모든 기업에 대해 계산(또는 같은 수급 기준일의 직전 값 재사용). 추가 네트워크 조회 0건.
+
+    거래정지 기업, 모든 기업 수급(flow)이 값을 내지 못한 기업, 확정일까지 종가가 80거래일 이어지지 않는 기업에는 줄을 만들지 않는다.
+    직전 값은 flow_all이 이번에 실제로 이어 쓴 기업(flowKept)이고 종가 이력이 그때와 같을 때만 쓴다. flow를 만들지 못했으면 이어 쓰지 않는다.
+    계산에 쓴 종가의 식별값을 market.gaugeMarks에 적어 다음 계산이 견주게 한다.
+    """
     if not market:
         return None
-    fdate = P['flowDate']
-    as_of = dash(fdate)
-    days = [d for d in P['cal'] if d <= fdate]
-    idx = {d: i for i, d in enumerate(P['cal'])}
-    tail = days[-120:]
-    prev = (old or {}).get('flow5') if isinstance(old, dict) else None
-    prev_rows = prev.get('rows') if isinstance(prev, dict) and prev.get('ver') == 1 and prev.get('asOf') == as_of and isinstance(prev.get('rows'), dict) else {}
-    by = {s['code']: s for s in uni}
-    rows = {}
+    days, past = [d for d in P['cal'] if d <= P['flowDate']], gauge_before(P, old)
+    calc, by, stop = None if flow is None else flow['rows'], {s['code']: s for s in uni}, set(P.get('stop') or ())
+    rows, marks = {}, {}
     for u in market['universe']['rows']:
-        c = u[0]
-        s = by.get(c)
-        if not s:
+        c, s = u[0], by.get(u[0])
+        if not s or s.get('halt') or c in stop or calc is not None and len(calc.get(c) or ()) != len(FLOW_COLS):
             continue
-        fl = s.get('flow')
-        if fl:
-            uc = s.get('uc') or []
-            closes = {d: uc[idx[d]] for d in tail if idx[d] < len(uc) and uc[idx[d]]}
-            q = flow_osc_5d(days, fl, closes, s.get('shares'), P['osc_pct'])
+        v = gauge_closes(s, P['cal'], P['flowDate'])
+        if not v:
+            continue
+        mark = close_mark(v)
+        if s.get('flow') and not s.get('flowFail') and (s.get('flowPages', 0) >= 2 or s.get('flowExhausted')):
+            q = flow_osc_5d(days, s['flow'], dict(v), s.get('shares'), P['osc_pct'])
             if q:
                 rows[c] = [q['fill'], q['up'], q['low']]
-        elif c in prev_rows:
-            rows[c] = prev_rows[c]
-    return {'ver': 1, 'asOf': as_of, 'rows': rows}
+        elif calc is not None and s.get('flowKept') and past.get(c, (None, None))[1] == mark:
+            rows[c] = list(past[c][0])
+        if c in rows:
+            marks[c] = mark
+    market['gaugeMarks'] = marks
+    return {'ver': 1, 'asOf': dash(P['flowDate']), 'rows': rows}
 
 
-def public_flow5(flow5, universe_codes):
-    """5일합식 참고 게이지의 공개용 화이트리스트 투영: {ver:1, asOf, rows:{code:[fill,up,low]}}."""
-    if not isinstance(flow5, dict) or flow5.get('ver') != 1:
+def flow5_row_ok(v):
+    """[채움 0~100, 방향 0·1·없음, 낮은 구간 0·1]. 참·거짓이나 소수는 받지 않는다."""
+    return isinstance(v, list) and len(v) == 3 and type(v[0]) is int and 0 <= v[0] <= 100 and (v[1] is None or type(v[1]) is int and v[1] in (0, 1)) and type(v[2]) is int and v[2] in (0, 1)
+
+
+def flow5_problem(f, codes, flow_date=None):
+    """5일합 수급 묶음이 깨졌으면 그 이유 한 줄. 멀쩡하면 None. 값을 낼 수 없는 기업은 줄이 없으므로 시장 목록보다 적을 수는 있어도 목록에 없는 기업이 있으면 안 된다."""
+    if not isinstance(f, dict) or set(f) != set(FLOW5_KEYS) or type(f['ver']) is not int or f['ver'] != 1 or not isinstance(f['rows'], dict):
+        return '5일합 수급 형식'
+    if not real_date(f['asOf']) or flow_date is not None and f['asOf'] != flow_date:
+        return '5일합 수급 기준일({})'.format(f['asOf'])
+    over = set(f['rows']) - set(codes)
+    if over:
+        return '5일합 수급에 시장 목록에 없는 기업 {}곳'.format(len(over))
+    return next(('5일합 수급 행({})'.format(c) for c, v in f['rows'].items() if not flow5_row_ok(v)), None)
+
+
+def public_flow5(flow5, universe_codes, flow_date=None):
+    """5일합식 참고 게이지의 공개용 사본 {ver:1, asOf, rows:{code:[fill,up,low]}}. 한 줄이라도 모양이 다르면 일부만 싣지 않고 None을 돌려준다(그러면 사이트 만들기가 멈춘다)."""
+    codes = list(universe_codes)
+    if not isinstance(flow5, dict):
         return None
-    as_of = flow5.get('asOf')
-    if not isinstance(as_of, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', as_of):
+    out = {k: flow5.get(k) for k in FLOW5_KEYS}
+    if flow5_problem(out, codes, flow_date):
         return None
-    src = flow5.get('rows')
-    if not isinstance(src, dict):
-        return None
-    uni = set(universe_codes)
-    rows = {}
-    for c, v in src.items():
-        if c in uni and isinstance(v, list) and len(v) == 3 and type(v[0]) is int and 0 <= v[0] <= 100 and v[1] in (None, 0, 1) and v[2] in (0, 1):
-            rows[c] = [v[0], v[1], v[2]]
-    return {'ver': 1, 'asOf': as_of, 'rows': rows}
+    return dict(out, rows={c: list(out['rows'][c]) for c in codes if c in out['rows']})
 
 
 def strip_local_only(o):
@@ -357,14 +469,29 @@ def v7_problem(d):
         s = r.get('state3') if isinstance(r, dict) else None
         if s and (s['expState'] not in EXP_TEXT or s['csState'] not in CS_TEXT or any((r['points'].get(k) or 0) > w + 1e-9 for k, w in s['weights'].items())):
             return '3단계 상태({})'.format(r['code'])
-    f5 = d.get('flow5')
+    f5, f = d.get('flow5'), d.get('flow')
     if f5 is not None:
-        if not (isinstance(f5, dict) and f5.get('ver') == 1 and isinstance(f5.get('asOf'), str) and isinstance(f5.get('rows'), dict)):
-            return '5일합 수급 형식'
-        for c, v in f5['rows'].items():
-            if not (isinstance(v, list) and len(v) == 3 and type(v[0]) is int and 0 <= v[0] <= 100 and v[1] in (None, 0, 1) and v[2] in (0, 1)):
-                return '5일합 수급 행({})'.format(c)
+        why = flow5_problem(f5, [x[0] for x in (m.get('universe') or {}).get('rows') or []], d.get('flowDate'))
+        if why:
+            return why
+        if isinstance(f, dict) and any(len(f['rows'].get(c) or ()) != len(FLOW_COLS) for c in f5['rows']):
+            return '5일합 수급에 모든 기업 수급을 계산하지 못한 기업이 있음'
+    if d.get('asOf') is not None:
+        return asof_problem(d['asOf'], d)
     return None
+
+
+def v7_lost(d, pub):
+    """공개본에서 사라졌거나 달라진 7판 칸의 이름. 7판 칸에는 숨길 것이 없으므로 원본 그대로 실려야 한다."""
+    def part(v, *keys):
+        return [[x.get(k) for k in keys] for x in v or [] if isinstance(x, dict)]
+
+    def parts(x):
+        m = x.get('market') or {}
+        return {'5일합 수급': x.get('flow5'), '자료별 기준일': x.get('asOf'), '테마 묶음': m.get('themeGroups'), '업종 확산도': [m.get('breadthAsOf'), part(m.get('industries'), 'above60', 'flowMed', 'flowPos5')],
+                '섹터 테마': part((x.get('rotation') or {}).get('sectors'), 'themes'), '3단계 상태': part(x.get('stocks'), 'state3', 'grade', 'gradeText'), '하루 평균 수출': part(x.get('exports'), 'yoyDailyPct', 'workDays', 'workSrc', 'dailyWhy')}
+    a, b = parts(d), parts(pub)
+    return [k for k in a if a[k] != b[k]]
 # <<< V7 끝
 
 
@@ -441,18 +568,25 @@ PATCHES = [      # (찾을 글, 바꿀 글). 모두 정확히 한 번만 나와�
     ("        score_stage3(r, r['status'] in ('turn', 'deep'), ctx.krx_ok and (r['disclosureOk'] or not ctx.krx_now_only))\n",
      "        score_stage3(r, r['status'] in ('turn', 'deep'), ctx.krx_ok and (r['disclosureOk'] or not ctx.krx_now_only))\n        r['state3'] = stage3_states(r)\n"),
     ("    show = picks + alt\n", "    stage3_peers(picks)\n    stage3_peers(alt)\n    show = picks + alt\n"),
-    ("    flow = extra('모든 기업 수급 계산', flow_all, ctx, P, P['full'], market, old, screen='수급 오실레이터') if market else None\n",
-     "    flow = extra('모든 기업 수급 계산', flow_all, ctx, P, P['full'], market, old, screen='수급 오실레이터') if market else None\n"
-     "    flow5 = extra('5일합 수급 계산', flow5_all, P, P['full'], market, old, screen='5일합 수급') if market else None\n"),
-    ("    x = P['xchk']\n    if x['mismatch']:\n",
-     "    if market:\n        extra('업종 확산도 계산', attach_breadth, market, P['full'], P['cal'], P['flowDate'], flow, screen='업종 확산도')\n        extra('테마 묶음 정리', attach_themes, market, rotation, screen='테마 묶음')\n    x = P['xchk']\n    if x['mismatch']:\n"),
+    ("    flow = extra('모든 기업 수급 계산', lambda: flow_all(ctx, P, P['full'], market, old, must=reps), screen='수급 오실레이터') if market else None\n"
+     "    extra('마지막 정지·수급 맞춤', settle, P, P.get('full'), rotation, rows2, exc2, picks, alts, screen='늦게 멈춘 기업을 뺀')\n",
+     "    flow = extra('모든 기업 수급 계산', lambda: flow_all(ctx, P, P['full'], market, old, must=reps), screen='수급 오실레이터') if market else None\n"
+     "    extra('마지막 정지·수급 맞춤', settle, P, P.get('full'), rotation, rows2, exc2, picks, alts, screen='늦게 멈춘 기업을 뺀')\n"
+     "    extra('3단계 비교 순위 정리', rank_peers, rows2, picks, alts, screen='3단계 비교 순위')\n"
+     "    flow5 = extra('5일합 수급 계산', flow5_all, P, P['full'], market, old, flow, screen='5일합 수급') if market else None\n"
+     '    if market:\n'
+     "        extra('업종 확산도 계산', attach_breadth, market, P['full'], P['cal'], P['flowDate'], flow, screen='업종 확산도')\n"
+     "        extra('테마 묶음 정리', attach_themes, market, rotation, screen='테마 묶음')\n"),
     ("        'rotation': rotation, 'board': P.get('board'), 'market': market, 'flow': flow, 'sectors': rows1,",
      "        'rotation': rotation, 'board': P.get('board'), 'market': market, 'flow': flow, 'flow5': flow5, 'sectors': rows1,"),
     ("        'disclaimer': '공개 데이터 기반 정량 스크리닝 도구이며 매수 추천이 아닙니다.'}\n    return data\n",
      "        'disclaimer': '공개 데이터 기반 정량 스크리닝 도구이며 매수 추천이 아닙니다.'}\n    data['asOf'] = extra('기준일 정리', asof_meta, data, screen='기준일')\n    return data\n"),
-    ("    d['flow'] = public_flow_all(d.get('flow'), [x[0] for x in m['universe']['rows']]) if m else None\n",
-     "    d['flow'] = public_flow_all(d.get('flow'), [x[0] for x in m['universe']['rows']]) if m else None\n"
-     "    d['flow5'] = public_flow5(d.get('flow5'), [x[0] for x in m['universe']['rows']]) if m else None\n"),
+    ("    d['flow'] = public_flow_all(d.get('flow'), [x[0] for x in m['universe']['rows']], (d.get('params') or {}).get('oscPct')) if m else None\n",
+     "    d['flow'] = public_flow_all(d.get('flow'), [x[0] for x in m['universe']['rows']], (d.get('params') or {}).get('oscPct')) if m else None\n"
+     "    if 'flow5' in d:\n"
+     "        d['flow5'] = public_flow5(d['flow5'], [x[0] for x in m['universe']['rows']], d.get('flowDate')) if m else None\n"),
+    ("'rotation', 'board', 'market', 'flow', 'sectors', 'excludedSectors',",
+     "'rotation', 'board', 'market', 'flow', 'flow5', 'asOf', 'sectors', 'excludedSectors',"),
     ("    d['priceCheck'].pop('samples', None)\n    return d\n", "    d['priceCheck'].pop('samples', None)\n    return strip_local_only(d)\n")]
 ANCHOR = '# =====================================================================\n# 전체 실행\n'
 
@@ -469,7 +603,7 @@ def patch_engine(src):
         raise SystemExit('6판 엔진이 아닙니다(flow_all 없음)')
     if 'def stage3_states(' in src:
         raise SystemExit('이미 합친 엔진입니다')
-    for a, b in PATCHES + [(ANCHOR, v7_block() + '\n\n' + ANCHOR), ('from datetime import datetime, timedelta, timezone\n', 'from datetime import date, datetime, timedelta, timezone\n')]:
+    for a, b in PATCHES + [(ANCHOR, v7_block() + '\n\n' + ANCHOR), ('from datetime import datetime, timedelta, timezone\n', 'from datetime import date, datetime, timedelta, timezone\n'), ('import html\n', 'import hashlib\nimport html\n')]:
         if src.count(a) != 1:
             raise SystemExit('합칠 자리를 찾지 못했습니다({}번 나옴): {}'.format(src.count(a), a.strip()[:90]))
         src = src.replace(a, b)
@@ -488,7 +622,10 @@ if __name__ == '__main__':
             f.write(out)
         print('썼습니다:', os.path.abspath(a[2]))
     elif a[:1] == ['--leak'] and len(a) == 3:
-        L, P = [json.load(open(p, encoding='utf-8')) for p in a[1:]]
+        try:
+            L, P = [strict_json(open(p, encoding='utf-8').read()) for p in a[1:]]
+        except (OSError, ValueError) as ex:
+            sys.exit('7판 누출 검사: 파일을 읽지 못함({})'.format(ex))
         bad = leak_v7(P, L) + [x for x in [v7_problem(P)] if x]
         print('7판 누출 검사:', '이상 없음' if not bad else bad)
         sys.exit(bool(bad))

@@ -26,8 +26,8 @@ import sector_muse as sm  # noqa: E402
 WORKFLOW = 'update.yml'
 NAME = '주도업종 레이더'
 DESC = '시황, 추세가 있는 섹터, 기업의 수급과 이동평균선, 주도업종과 테마, 종가 후보와 상한가 목록을 한 화면에서 봅니다. 공개 데이터로 계산합니다.'
-# 공개 파일에 있으면 안 되는 항목: 증권사 추정치·목표주가·리포트, 재무 금액, 테마 전체 구성, 내부 진단값
-BANNED = {'fy', 'target', 'opinion', 'analysts', 'brokers', 'targetUps30d', 'targetDowns30d', 'reports', 'summary', 'op', 'ni', 'debtRatio', 'reserveRatio', 'm', 'ic', 'top', 'byHost', 'failedSamples', 'samples'}
+# 공개 파일에 있으면 안 되는 항목: 증권사 추정치·목표주가·리포트, 재무 금액, 테마 전체 구성, 내부 진단값, 로컬 전용 칸
+BANNED = {'fy', 'target', 'opinion', 'analysts', 'brokers', 'targetUps30d', 'targetDowns30d', 'reports', 'summary', 'op', 'ni', 'debtRatio', 'reserveRatio', 'm', 'ic', 'top', 'byHost', 'failedSamples', 'samples', *sm.LOCAL_ONLY}
 CORE, MAX_CORE_FAIL = 'm.stock.naver.com', 0.08
 MAX_FAIL = 0.10            # 조회 실패가 이보다 많으면 올리지 않고 기존 화면을 둔다
 BG, GRAY, RED = (20, 23, 27), (138, 147, 158), (226, 87, 93)
@@ -121,12 +121,41 @@ def banned_keys(o, path=''):
             yield from banned_keys(x, path)
 
 
-def problems(d, prev=None):
-    """올리면 안 될 만큼 비어 있거나 직전 배포본보다 오래된 결과를 걸러 낸다. 하나라도 있으면 기존 사이트를 그대로 둔다."""
-    c, f = d['counts'], d['fetch']
-    out = []
+def policy(d):
+    """약속한 모양이 아니거나 서로 어긋나는 자료를 걸러 낸다. 얼마나 모였는지와 상관없는 검사라 --force로도 지나갈 수 없다."""
+    out, m, f = [], d.get('market'), d.get('flow')
     if d.get('schemaVersion') != sm.SCHEMA_VERSION:
         out.append('데이터 형식 버전이 다릅니다')
+    if m:
+        why = sm.universe_problem(m.get('universe'))
+        if why:
+            return out + [why]      # 목록이 깨졌으면 수급과 견줄 수 없다
+    if f is not None:      # 수급 묶음이 통째로 없으면 화면이 예전 방식으로 보여 주므로 막지 않는다. 깨진 채로는 올리지 않는다
+        p = (d.get('params') or {}).get('oscPct')
+        why = '시장 목록이 없습니다' if not m else '계산 기준이 없습니다' if p is None else sm.flow_problem(f, [x[0] for x in m['universe']['rows']], p)
+        if not why and f['asOf'] != d.get('flowDate'):
+            why = '기준일이 다릅니다({}, {})'.format(f['asOf'], d.get('flowDate'))
+        if why:
+            out.append('모든 기업 수급: ' + why)
+    if not out:      # 7판 칸(5일합, 기준일, 확산도, 테마 묶음, 3단계 상태)도 모양이 다르면 올리지 않는다
+        try:
+            why = sm.v7_problem(d)
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as ex:
+            why = '칸이 빠졌거나 종류가 다름({})'.format(type(ex).__name__)
+        if why:
+            out.append('7판 자료: ' + why)
+    return out
+
+
+def problems(d, prev=None):
+    """올리면 안 되는 까닭 모두. 모양이 깨졌으면 그것만 알린다. 하나라도 있으면 기존 사이트를 그대로 둔다."""
+    return policy(d) or quality(d, prev)
+
+
+def quality(d, prev=None):
+    """올리면 안 될 만큼 비어 있거나 직전 배포본보다 오래된 결과를 걸러 낸다."""
+    c, f = d['counts'], d['fetch']
+    out = []
     if not d.get('market'):
         out.append('시장·테마 자료가 없습니다')
     r = d.get('rotation') or {}
@@ -142,16 +171,6 @@ def problems(d, prev=None):
     n = len((d.get('market') or {}).get('themes') or [])
     if d.get('market') and n < sm.MIN_THEMES:
         out.append('테마가 {}개뿐입니다'.format(n))
-    if d.get('market') and d.get('flow') is not None:      # 수급 묶음이 통째로 없으면 화면이 예전 방식으로 보여 주므로 막지 않는다. 깨진 채로는 올리지 않는다
-        why = sm.flow_problem(d['flow'], [x[0] for x in ((d['market'].get('universe') or {}).get('rows')) or []])
-        if why:
-            out.append('모든 기업 수급: ' + why)
-        elif d['flow']['asOf'] != d.get('flowDate'):
-            out.append('모든 기업 수급의 기준일이 다릅니다({}, {})'.format(d['flow']['asOf'], d.get('flowDate')))
-    if hasattr(sm, 'v7_problem'):
-        why7 = sm.v7_problem(d)
-        if why7:
-            out.append('7판 자료: ' + why7)
     if prev and prev.get('schemaVersion') == d.get('schemaVersion'):
         for k, name in (('tradeDay', '시세 기준일'), ('flowDate', '수급 기준일')):
             if (d.get(k) or '') < (prev.get(k) or ''):
@@ -166,10 +185,13 @@ V7_AUX_FILES = ('links.json', 'calendar.json', 'disclosures.json', 'taiwan-month
 
 
 def build(data, out, repo='', force=False, prev=None, sync=None, aux=''):
-    bad = problems(data, prev)
-    if bad and not force:
+    bad = policy(data) or ([] if force else quality(data, prev))
+    if bad:
         raise SystemExit('사이트를 만들지 않았습니다: ' + ' / '.join(bad))
     pub = sm.public_copy(data)
+    bad = policy(pub) + (['모든 기업 수급이 공개본에서 빠졌습니다'] if data.get('flow') is not None and pub.get('flow') is None else []) + ['7판 자료가 공개본에서 빠지거나 바뀌었습니다({})'.format(k) for k in sm.v7_lost(data, pub)]
+    if bad:
+        raise SystemExit('공개본이 약속한 모양이 아닙니다: ' + ' / '.join(bad))
     left = sorted(set(banned_keys(pub)))
     if left:
         raise SystemExit('공개하면 안 되는 항목이 남아 있습니다: ' + ', '.join(left[:10]))
@@ -254,26 +276,73 @@ def self_test():
             self.assertEqual(list(banned_keys({'a': [{'target': 1}, {'b': {'fy': []}}]})), ['/a/target', '/a/b/fy'])
 
         def test_problems(self):
-            d = {'schemaVersion': sm.SCHEMA_VERSION, 'rotation': {'sectors': [0], 'rows': [], 'lineDates': [0], 'rules': sm.ROT_RULES}, 'market': {}, 'counts': {'sectorsCompared': 70, 'stage2Analyzed': 120}, 'fetch': {'requests': 100, 'failures': 11}}
+            def uni(codes):
+                return {'cols': list(sm.UNI_COLS), 'rows': [[c] + [None] * (len(sm.UNI_COLS) - 1) for c in codes]}
+            many = ['{:05d}0'.format(i) for i in range(2100)]
+            d = {'schemaVersion': sm.SCHEMA_VERSION, 'params': {'oscPct': 25.0}, 'rotation': {'sectors': [0], 'rows': [], 'lineDates': [0], 'rules': sm.ROT_RULES}, 'market': {}, 'counts': {'sectorsCompared': 70, 'stage2Analyzed': 120}, 'fetch': {'requests': 100, 'failures': 11}}
             self.assertEqual(len(problems(d)), 2)
-            d['market'], d['fetch']['failures'] = {'themes': [0] * 260, 'universe': {'rows': [0] * 1800}}, 10
+            d['market'], d['fetch']['failures'] = {'themes': [0] * 260, 'universe': uni(many[:1800])}, 10
             d.update(tradeDay='2027-01-04', flowDate='2026-12-30')
             self.assertEqual(problems(d), [])
             self.assertEqual(problems(d, d), [])
             self.assertEqual([len(problems(dict(d, rotation=r))) for r in (None, {'sectors': []}, dict(d['rotation'], rules={'ver': 4}), dict(d['rotation'], rows=None), dict(d['rotation'], lineDates=[]))], [1] * 5)
             self.assertEqual(problems(d, {'schemaVersion': -1, 'tradeDay': '2099-01-01'}), [])      # 형식이 바뀐 배포본과는 견주지 않는다
-            p = dict(d, tradeDay='2027-01-05', flowDate='2027-01-04', market={'universe': {'rows': [0] * 2100}})
+            p = dict(d, tradeDay='2027-01-05', flowDate='2027-01-04', market={'universe': uni(many)})
             self.assertEqual(len(problems(d, p)), 3)
             # 모든 기업 수급: 없으면 지나가고, 있으면 시장 목록과 한 곳도 빠짐없이 맞아야 한다
             ok = [42, 41.7, 38.3, 0, 1, 0, 6, -0.35, 3, 2, -3, 0.051, 0.123, 0.312, 0.441, None, 0.02145, '.' * 20 + 'A3w' * 13 + 'b']
+            codes = ['000010', '0147B0', '000030']
             f = {'ver': sm.FLOW_VER, 'asOf': '2026-12-30', 'oscPct': 25.0, 'need': sm.FLOW_NEED, 'days': sm.SERIES_DAYS, 'asked': 3, 'missed': 0, 'reused': 0, 'cols': list(sm.FLOW_COLS), 'rows': {'000010': ok, '0147B0': ['short', 41], '000030': ['halt']}}
-            e = dict(d, flow=f, market={'themes': [0] * 260, 'universe': {'rows': [['000010'], ['0147B0'], ['000030']]}})
+            e = dict(d, flow=f, market={'themes': [0] * 260, 'universe': uni(codes)})
             self.assertEqual((problems(e), problems(dict(d, flow=None))), ([], []))
             less = {k: v for k, v in f['rows'].items() if k != '000030'}
-            for bad in (dict(f, ver=2), dict(f, cols=f['cols'][1:]), dict(f, rows=less), dict(f, rows=dict(f['rows'], x=['halt'])), dict(f, rows=dict(less, **{'000030': ['왜']})), dict(f, rows=dict(less, **{'000030': ok[:-1]})),
-                        dict(f, rows=dict(less, **{'000030': ok[:-1] + ['<' * 60]})), dict(f, asOf='2026-12-29'), dict(f, extra=1), {}, []):
-                self.assertEqual(len(problems(dict(e, flow=bad))), 1, bad)
-            d['market'] = {'themes': [0] * 9}
+            row = lambda v: dict(f, rows=dict(less, **{'000030': v}))
+            broken = [dict(e, flow=x) for x in (
+                dict(f, ver=2), dict(f, ver=True), dict(f, cols=f['cols'][1:]), dict(f, rows=less), dict(f, rows=dict(f['rows'], x=['halt'])), row(['왜']), row(['date', '2026-02-31']), row(ok[:-1]), row(ok[:-1] + ['<' * 60]), row(ok[:-2] + [0, ok[-1]]),
+                row(ok[:8] + [None] + ok[9:]), dict(f, asOf='2026-12-29'), dict(f, extra=1), dict(f, oscPct=30.0), dict(f, oscPct=float('nan')), dict(f, reused=4), {}, [])]
+            broken += [dict(e, market=None), dict(e, params={}), dict(e, params={'oscPct': 20.0}), dict(e, schemaVersion=-1)]
+            broken += [dict(e, market=dict(e['market'], universe=x)) for x in (uni(codes + codes[:1]), uni(codes[:2] + ['INVALID-CODE']), dict(uni(codes), extra=1), {'cols': sm.UNI_COLS + ['closeBy'], 'rows': [r + [1] for r in uni(codes)['rows']]}, None)]
+            # 7판 칸: 없으면 지나가고, 있으면 시장 목록·기준일과 맞아야 한다
+            day, f5 = {'date': '2026-12-30', 'final': True}, {'ver': 1, 'asOf': '2026-12-30', 'rows': {'000010': [55, None, 0]}}
+            month, sold = {'date': '2026-12-30', 'open': False, 'rows': [['2026-12', 0.1, 0.1]]}, {'freq': '월간 통계', 'asOf': '2026-11', 'period': '2026-11', 'late': False}
+            body = dict(e, live=False, consensusAsOf='2026-12-30', exports=[sold], rotation=dict(d['rotation'], mood={'months': {'TIP': month, 'QQQ': None}}))
+            at = {'kr': {'price': {'date': '2027-01-04', 'final': True}, 'flow': day, 'consensus': day}, 'us': {'index': None, 'months': {'TIP': dict(day, month='2026-12')}}, 'export': {'monthly': {'date': '2026-11', 'period': '2026-11', 'final': True, 'late': False, 'mixed': False}}}
+            seven = dict(body, flow5=f5, asOf=at)
+            self.assertEqual(problems(seven), [])
+            broken += [dict(seven, flow5=x) for x in (dict(f5, ver=True), dict(f5, raw=1), dict(f5, asOf='2026-12-29'), dict(f5, asOf='2026-02-31'), dict(f5, rows={'999990': [1, 0, 0]}), dict(f5, rows={'0147B0': [1, 0, 0]}), dict(f5, rows={'000030': [1, 0, 0]}),
+                                                     dict(f5, rows={'000010': [101, 0, 0]}), dict(f5, rows={'000010': [1, True, 0]}), dict(f5, rows={'000010': [1.0, 0, 0]}), dict(f5, rows=[]), {}, [])]
+            broken += [dict(seven, asOf=x) for x in (dict(at, memo=1), dict(at, kr=dict(at['kr'], flow=dict(day, date='2026-12-29'))), dict(at, us={'index': day, 'months': {'TIP': day}}), dict(at, export={'비밀': day}), dict(at, kr=dict(at['kr'], price=dict(day, final=1))), [], '비밀',
+                                                     dict(at, kr=dict(at['kr'], flow=dict(day, final=False))), dict(at, kr=dict(at['kr'], consensus=dict(day, date='1900-01-01'))), dict(at, us=dict(at['us'], months=dict(at['us']['months'], SPY=dict(day, month='2026-12')))),
+                                                     dict(at, us=dict(at['us'], months={'TIP': dict(day, month='[1234,5678]')})), dict(at, export={'monthly': dict(at['export']['monthly'], period='RAW_678')}), dict(at, export={'monthly': dict(at['export']['monthly'], late=0)}))]
+            # 본문과 기준일 묶음이 함께 틀린 것도 막는다
+            broken += [dict(x, asOf=sm.asof_meta(x)) for x in (dict(seven, consensusAsOf='2026-02-31'), dict(seven, exports=[dict(sold, period='RAW_678')]), dict(seven, exports=[dict(sold, asOf='2026-13', period='2026-13')]),
+                                                              dict(seven, rotation=dict(seven['rotation'], mood={'months': {'SPY': month}})), dict(seven, rotation=dict(seven['rotation'], mood={'months': {'TIP': dict(month, rows=[['[1234,5678]', 0, 0]])}})))]
+            broken += [dict(e, market=dict(e['market'], industries=[{'id': '1', 'name': '가', 'n': 3, 'above60': [1, 2, 3, 4]}])), dict(e, market=dict(e['market'], themeGroups=[['보안', ['55']]]))]
+            thin = dict(e, counts={'sectorsCompared': 1, 'stage2Analyzed': 0})
+            keep = sm.public_copy
+            try:
+                for force in (False, True):      # 모양이 깨진 자료는 --force로도 지나가지 못한다
+                    for bad in broken:
+                        self.assertEqual(len(problems(bad)), 1, bad)
+                        with self.assertRaisesRegex(SystemExit, '사이트를 만들지 않았습니다'):
+                            build(bad, '/없는 폴더', force=force)
+                    for spoil in (lambda x: dict(x, flow=None), lambda x: dict(x, flow=dict(f, rows=less)), lambda x: dict(x, market=dict(e['market'], universe=uni(codes[:2])))):
+                        sm.public_copy = spoil      # 공개본을 만드는 사이에 수급이 사라지거나 줄었다
+                        with self.assertRaisesRegex(SystemExit, '공개본이 약속한 모양이 아닙니다'):
+                            build(e, '/없는 폴더', force=force)
+                    for k, v in (('flow5', None), ('flow5', dict(f5, rows={})), ('asOf', None)):
+                        sm.public_copy = lambda x: dict(x, **{k: v})      # 7판 칸이 조용히 사라지거나 줄었다
+                        with self.assertRaisesRegex(SystemExit, '공개본이 약속한 모양이 아닙니다.*7판 자료가 공개본에서'):
+                            build(seven, '/없는 폴더', force=force)
+                    for k in ('target', 'gaugeMarks', 'osc5d'):
+                        sm.public_copy = lambda x: dict(x, market=dict(x['market'], **{k: {}}))
+                        with self.assertRaisesRegex(SystemExit, '공개하면 안 되는 항목'):
+                            build(e, '/없는 폴더', force=force)
+                    with self.assertRaisesRegex(SystemExit, '공개하면 안 되는 항목' if force else '너무 적습니다'):      # 수집이 모자란 것만 --force로 지나간다
+                        build(thin, '/없는 폴더', force=force)
+            finally:
+                sm.public_copy = keep
+            d['market'] = {'themes': [0] * 9, 'universe': uni(codes)}
             d['fetch']['byHost'] = {CORE: {'requests': 100, 'failures': 9}}
             self.assertEqual(len(problems(d)), 2)
     r = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(T))
@@ -290,7 +359,7 @@ def main():
     p.add_argument('--repo', default=os.environ.get('GITHUB_REPOSITORY', ''), help='소유자/저장소 이름')
     p.add_argument('--prev', default='', help='직전 배포본 data.json. 이보다 오래되거나 크게 줄었으면 만들지 않는다')
     p.add_argument('--aux', default='', help='7판 보조 JSON(calendar/disclosures/taiwan-monthly/links) 폴더')
-    p.add_argument('--force', action='store_true', help='자료가 부족해도 만든다(시험용)')
+    p.add_argument('--force', action='store_true', help='자료가 부족해도 만든다(시험용). 모양이 깨진 자료와 공개하면 안 되는 항목은 그래도 막는다')
     p.add_argument('--trading-day', action='store_true')
     p.add_argument('--self-test', action='store_true')
     a = p.parse_args()
@@ -301,7 +370,10 @@ def main():
         print('run=' + ('false' if n.weekday() > 4 or sm.ymd(n) in sm.KRX_HOLIDAYS else 'true'))
         return 0
     with open(a.data, encoding='utf-8') as f:
-        data = json.load(f)
+        try:
+            data = sm.strict_json(f.read())
+        except ValueError as ex:
+            raise SystemExit('사이트를 만들지 않았습니다: 계산 결과를 읽지 못했습니다({})'.format(ex))
     conf, p = os.environ.get('SYNC_CONFIG', ''), os.path.join(HERE, 'sync.json')      # 깃허브에서는 저장소 변수, 내 컴퓨터에서는 올리지 않는 sync.json
     if not conf and os.path.exists(p):
         with open(p, encoding='utf-8-sig') as f:
