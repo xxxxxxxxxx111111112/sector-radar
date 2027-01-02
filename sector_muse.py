@@ -1044,7 +1044,7 @@ def load_quotes(ctx, stocks):
                 code = (d.get('compareToPreviousPrice') or {}).get('code')
                 if chg is not None and code in ('4', '5'):
                     chg = -abs(chg)
-                out[d['itemCode']] = {'day': str(d.get('localTradedAt') or '')[:10], 'px': px, 'prev': px - chg if chg is not None else None, 'vol': num(d.get('accumulatedTradingVolumeRaw')) or 0.0,
+                out[d['itemCode']] = {'day': str(d.get('localTradedAt') or '')[:10], 'px': px, 'prev': px - chg if chg is not None else None, 'vol': num(d.get('accumulatedTradingVolumeRaw')) or 0.0, 'ohl': [num(d.get(k + 'PriceRaw') or d.get(k + 'Price')) for k in ('open', 'high', 'low')],
                                       'halt': (d.get('tradeStopType') or {}).get('name') not in ('TRADING', None)}
     return out
 
@@ -2228,19 +2228,28 @@ def parse_ohlc(j, since):
 
 
 def board_bars(s, cal, now):
-    """달력의 마지막 BOARD_BARS일에 맞춘 일봉 목록. 없는 날과 믿기 어려운 날은 None. now: 마지막 날이 장중이거나 방금 끝나 야후 일봉이 덜 찼을 수 있는가.
+    """달력의 마지막 BOARD_BARS일에 맞춘 일봉 목록. 없는 날과 믿기 어려운 날은 None. now: 'live' 장중, 'done' 막 끝나 야후 일봉이 덜 찼을 수 있는 때, 그 밖에는 None.
 
-    이미 쓰고 있는 종가와 1% 넘게 다른 일봉은 권리락 처리 등이 어긋난 것으로 보고 버린다.
+    오늘 값은 네이버 실시간(s['now'])의 시가·고가·저가·현재가·거래량을 한 묶음으로 쓴다. 시각이 다른 값을 섞거나 거래량을 어림하지 않는다.
+    마감한 날은 이미 쓰고 있는 종가와 1%보다 더 다른 일봉을 권리락 처리 등이 어긋난 것으로 보고 버린다.
     """
     oh, c, out = s.get('oh') or {}, s['close'] if s.get('close') and s['close'][-1] else s['uc'], []
     for d, x in list(zip(cal, c))[-BOARD_BARS:]:
-        b = oh.get(d)
-        if x and d == cal[-1] and now and not s['halt'] and s['val'] > 0:
-            b = (b[0] if b else None, max(b[1], x) if b else x, min(b[2], x) if b else x, x, s.get('qvol') or max(b[4] if b else 0.0, s['val'] * 1e8 / s['quote']))
+        b, q = oh.get(d), s.get('now') if now and d == cal[-1] else None
+        if now == 'live' and d == cal[-1]:
+            b = None if s['halt'] else q or b
         elif not x or not b or abs(b[3] / x - 1) > 0.01:
-            b = None
+            b = (q[0], max(q[1], x), min(q[2], x), x, q[4]) if x and q and not s['halt'] else None
         out.append(b)
     return out
+
+
+def quote_bar(x, day):
+    """네이버 실시간 한 종목을 (시가, 고가, 저가, 현재가, 거래량)으로. 그날 값이 아니거나 거래가 없으면 None. 시간외(NXT) 값은 응답에 따로 있어 섞이지 않는다."""
+    if x['day'] != day or x['halt'] or not x['vol'] or not x['px']:
+        return None
+    o, h, l = [v if v and v > 0 else None for v in x.get('ohl') or (None,) * 3]
+    return o, max(h or x['px'], x['px']), min(l or x['px'], x['px']), x['px'], x['vol']
 
 
 def bar_move(b, i, k=3):
@@ -2262,8 +2271,11 @@ def dry_kind(b, i):
     if r is None or r0 is None or b[i][4] * 100 > b[i - 1][4] * DRY_RATE or bar_value(b, i - 1) < DRY_VALUE:
         return None
     past = [x and x[4] for x in b[max(0, i - 21):i - 1]]
-    if len(past) == 20 and all(past) and b[i - 1][4] >= 2 * mean(past) and b[i][0] and b[i][3] < b[i][0] and -1 <= r <= 1:
-        return 'pre'
+    if len(past) == 20 and all(past) and b[i - 1][4] >= 2 * mean(past) and -1 <= r <= 1:
+        if not b[i][0]:
+            return None      # 시가를 몰라 전조인지 가릴 수 없다. 다른 갈래로 넘기지 않는다
+        if b[i][3] < b[i][0]:
+            return 'pre'
     return 'rest' if r0 < 10 else 'hold' if r >= -1 else 'fall'
 
 
@@ -2306,19 +2318,18 @@ def board_lists(B, i):
 
 def board_load(ctx, P, uni, live):
     """통합 투자에 쓸 일봉과 수급을 채운다. 앞 단계에서 이미 받은 것은 다시 묻지 않는다."""
-    cal, P['qvol'] = P['cal'], {}
+    cal = P['cal']
     first = cal[-BOARD_BARS:]
 
     def bars(s):
         s['oh'] = parse_ohlc(ctx.fetch_json(yahoo_url(s, first), label='야후 일봉(목록) ' + s['name']), first[0])
     ctx.pmap(bars, [s for s in uni if not s.get('oh') and not s['halt']], 14)
     hm = now_kst().hour * 100 + now_kst().minute
-    now = live or cal[-1] == ymd(now_kst()) and hm < FLOW_FINAL_HM
-    for c, x in (load_quotes(ctx, [s for s in uni if not s['halt']]) if now else {}).items():      # 오늘 실제로 거래된 주식 수. 없을 때만 거래대금에서 어림한다
-        if x['day'] == dash(cal[-1]):
-            P['qvol'][c] = x['vol']
+    now = 'live' if live else 'done' if cal[-1] == ymd(now_kst()) and hm < FLOW_FINAL_HM else None
+    q = load_quotes(ctx, uni) if now else {}
+    P['stop'] = {s['code'] for s in uni if s['halt'] or q.get(s['code'], {}).get('halt')}      # 업종 목록을 받은 뒤에 멈춘 기업까지
     for s in uni:
-        s['qvol'] = P['qvol'].get(s['code'])
+        s['now'] = quote_bar(q[s['code']], dash(cal[-1])) if s['code'] in q else None
     B = {s['code']: board_bars(s, cal, now) for s in uni}
     n = BOARD_BARS
     hot = {c for i in (n - 1, n - 2) for v in board_lists(B, i).values() for c in v}
@@ -2332,13 +2343,13 @@ def board_load(ctx, P, uni, live):
 
 def board_money(P, uni):
     """R(외국인+기관 5거래일 순매수 ÷ 시가총액)로 본 업종과, 마이너스에서 플러스로 돌아선 기업."""
-    fd, days = P['flowDays'], P['flowDays'][-10:]
+    fd, days, stop = P['flowDays'], P['flowDays'][-10:], P.get('stop') or ()
 
     def ind(v, k):
         return sum(sum(flow_sums(x, fd[len(fd) - k - 5:len(fd) - k])[2:]) for x in v) / sum(x['last'] * x['shares'] / 1e8 for x in v) * 100
     rows = []
     for c in P['calc']:
-        v = [x for x in c['fm'] if x['last'] and all(d in x['flow'] and d in x['closeBy'] for d in fd[-8:])]      # 두 기간을 같은 기업끼리 견준다
+        v = [x for x in c['fm'] if x['code'] not in stop and x['last'] and all(d in x['flow'] and d in x['closeBy'] for d in fd[-8:])]      # 두 기간을 같은 기업끼리 견준다
         if v and len(v) * 2 >= len(c['fm']):
             a, b = ind(v, 0), ind(v, 3)
             rows.append([c['id'], rnd(a, 3), rnd(a - b, 3)])
@@ -2347,7 +2358,7 @@ def board_money(P, uni):
     turn = []
     for s in uni:
         f = s.get('flow') or {}
-        if s.get('halt') or s['cap'] < TURN_CAP or any(d not in f for d in days):
+        if s['code'] in stop or s['cap'] < TURN_CAP or any(d not in f for d in days):
             continue
         fo, og = [sum(f[d][j] for d in days[-5:]) for j in (0, 1)]
         both['total'] += 1
@@ -2383,7 +2394,7 @@ def board_view(ctx, P, secs, uni, warns, live):
         close[i] = [c for c in close[i] if (fin[c] or {}).get('ok')]
 
     def gaps(b):
-        v = [bar_move(b, i, 0) for i in range(e - GAP_LOOK + 1, e + 1)]
+        v = [bar_move(b, i, 0) for i in range(g - GAP_LOOK, g)]      # 오늘 아침 시가는 견줄 대상이므로 평균에 넣지 않는다
         v = [x for x in v if x is not None]
         return [rnd(mean(v)), rnd(sum(x > 0 for x in v) / len(v) * 100, 0), len(v)] if len(v) >= 30 else [None, None, len(v)]
 
@@ -2396,10 +2407,12 @@ def board_view(ctx, P, secs, uni, warns, live):
                 rnd(v / b[e - 1][4] * 100, 0) if b[e - 1] else None, rnd(bar_move(b, e - 1), 0), rnd(bar_value(b, e - 1), -1 if bar_value(b, e - 1) >= 100 else 0) if b[e - 1] else None,
                 rnd(sum(f[d][1] for d in w) / s['shares'] * 100, 3) if ok else None, inst_run(f, cal[:at]) if ok else None] + gaps(b)
 
-    def alive(v):      # 지금 거래가 멈춘 기업은 목록에서 뺀다
-        return [c for c in v if not by[c]['halt']]
+    stop = P.get('stop') or ()
+
+    def alive(v):      # 지금 거래가 멈춘 기업은 지금 목록에서 뺀다. 아침 갭과 지난 기록은 그대로 둔다
+        return [c for c in v if c not in stop]
     now = {k: {c: v[c] for c in alive(v)} if k == 'dry' else alive(v) for k, v in L[e].items()}
-    close[e] = alive(close[e])
+    pick = alive(close[e])
 
     def size(v):
         return sorted(v, key=lambda c: -bar_value(B[c], e))
@@ -2411,15 +2424,16 @@ def board_view(ctx, P, secs, uni, warns, live):
 
     # 아침 갭: 직전 거래일 목록이 다음 날 어떻게 열렸나
     def morning(i, extra=None):
-        v = {c: bar_move(B[c], i + 1, 0) for c in B}
+        v = {c: bar_move(B[c], i + 1, 0) for c in U[i]}
         m = [x for x in v.values() if x is not None]
         x = board_lists(U[i], i)
         kinds = {'limit': x['limit'], 'vol': [c for c in x['vol'] if c not in x['limit']], 'hold': [c for c, k in x['dry'].items() if k == 'hold'],
                  'close': extra if extra is not None else [c for c in U[i] if close_pass(by[c], B[c], i, cal)]}
-        return v, rnd(mean(m)) if len(m) >= len(B) / 2 else None, kinds
+        return v, rnd(mean(m)) if m and len(m) >= len(v) / 2 else None, kinds
     gap, mkt, kinds = morning(g - 1, close[g - 1])
-    rows = [[c, [k for k, v in kinds.items() if c in v], rnd(gap[c], 1), rnd(bar_move(B[c], g), 1)] for c in sorted({c for v in kinds.values() for c in v}) if gap[c] is not None or bar_move(B[c], g) is not None]
+    rows = [[c, [k for k, v in kinds.items() if c in v], rnd(gap[c], 1), rnd(bar_move(B[c], g), 1)] for c in sorted({c for v in kinds.values() for c in v})]
     rows.sort(key=lambda x: (x[2] is None, -(x[2] or 0)))
+    opened = [gap[c] for c in kinds['close'] if gap[c] is not None]
     rec = []
     for i in range(g - 1, g - 1 - REC_DAYS, -1):
         v, m, ks = morning(i)
@@ -2428,15 +2442,16 @@ def board_view(ctx, P, secs, uni, warns, live):
             x = [v[c] for c in ks[k] if v[c] is not None and m is not None]
             row.append([rnd(mean(x)) if x else None, len(x)])
         rec.append(row)
-    codes = sorted(c for c in {c for v in now.values() for c in v} | set(close[e]) | {x[0] for x in rows} if B[c][e])
-    miss = sum(1 for s in uni if not s['halt'] and not (B[s['code']][e] and B[s['code']][e][0]))
-    if miss > len(uni) * 0.05:
-        ctx.warn('통합 투자: {}종목의 {} 일봉을 받지 못해 목록에서 빠졌을 수 있습니다'.format(miss, dash(days[e])))
-    return {'day': dash(days[e]), 'open': e == g and live, 'gapDay': dash(days[g]), 'gapFrom': dash(days[g - 1]), 'flowDay': dash(cal[len(cal) - n + e - 1]),
+    codes = sorted(c for c in {c for v in now.values() for c in v} | set(pick) | {x[0] for x in rows} if B[c][e])
+    for i in sorted({e, g}):
+        miss = sum(1 for s in uni if s['code'] not in stop and not (B[s['code']][i] and B[s['code']][i][0]))
+        if miss > len(uni) * 0.05:
+            P.setdefault('boardGaps', []).append('통합 투자: {}종목의 {} 시세를 받지 못했습니다. 목록에서 빠진 기업이 있을 수 있습니다.'.format(miss, dash(days[i])))
+    return {'day': dash(days[e]), 'open': e == g and live, 'gapDay': dash(days[g]), 'gapFrom': dash(days[g - 1]), 'flowDay': dash(cal[len(cal) - n + e - 1]), 'prevDay': dash(days[e - 1]),
             'cols': ['r', 'val', 'vol', 'pos', 'vx', 'r0', 'val0', 'i5', 'run', 'gap', 'gapUp', 'gapN'], 'facts': {c: fact(c) for c in codes},
-            'close': size(close[e]), 'limit': size(now['limit']), 'touch': size(now['touch']), 'vol': size(now['vol']),
+            'close': size(pick), 'limit': size(now['limit']), 'touch': size(now['touch']), 'vol': size(now['vol']),
             'dry': [[c, now['dry'][c]] for c in sorted(now['dry'], key=lambda c: -bar_value(B[c], e - 1))], 'past': past,
-            'gap': {'market': mkt, 'rows': rows}, 'rec': rec, 'money': board_money(P, uni), 'check': BOARD_CHECK, 'rules': BOARD_RULES}
+            'gap': {'market': mkt, 'close': [rnd(mean(opened)) if opened else None, len(opened), len(kinds['close'])], 'rows': rows}, 'rec': rec, 'money': board_money(P, uni), 'check': BOARD_CHECK, 'rules': BOARD_RULES}
 
 
 # =====================================================================
@@ -2837,7 +2852,7 @@ def opened_today(ctx):
     at, st, n = str(d.get('localTradedAt') or '')[:10], str(d.get('marketStatus') or ''), now_kst()
     if not at and not st:
         return n.hour >= 10      # 알 수 없을 때: 늦어도 10시에는 연다. 그 전이면 전 거래일 자료로 두는 편이 안전하다
-    return st == 'OPEN' or not st.startswith('PRE') and at >= n.strftime('%Y-%m-%d')
+    return st == 'OPEN' or not st.startswith('PRE') and at >= n.strftime('%Y-%m-%d') and not (st == 'CLOSE' and n.hour * 100 + n.minute < 1530)
 
 
 def setup_market(ctx, P):
@@ -2954,6 +2969,7 @@ def run_stages(ctx, P, live, out_dir, early):
     gaps = find_gaps(n, cal[-1], P['flowDate'], rows2, len((market or {}).get('themes') or []), P.get('oldQuotes', 0), P.get('newQuotes', 0))
     if nv > len(used) * 0.3:
         gaps.append('야후 시세를 받지 못해 {}종목 중 {}종목은 네이버 종가로 계산했습니다. 네이버 종가에는 시간외 거래(NXT) 가격이 섞일 수 있습니다.'.format(len(used), nv))
+    gaps += P.get('boardGaps', [])
     data = {
         'schemaVersion': SCHEMA_VERSION, 'krxOk': ctx.krx_ok, 'generatedAtKst': n.strftime('%Y-%m-%d %H:%M:%S'), 'elapsedSec': rnd(time.time() - ctx.t0, 1),
         'tradeDay': dash(cal[-1]), 'nextTradeDay': dash(next_trade_day(cal[-1])), 'live': live, 'session': '장중(현재가 기준)' if live else '정규장 종가 기준', 'flowDate': dash(P['flowDate']), 'consensusAsOf': P['consensusAsOf'],
@@ -3822,13 +3838,18 @@ def self_test():
             s = {'uc': [100.0, 101.0, 102.0, 110.0], 'oh': {1: (1, 1, 1, 100.0, 9.0), 2: (1, 1, 1, 103.0, 9.0), 4: (104.0, 108.0, 103.0, 107.0, 2.0)}, 'halt': False, 'val': 0.00000011 * 50, 'quote': 110.0}
             b = board_bars(s, cal, False)
             self.assertEqual(b, [(1, 1, 1, 100.0, 9.0), None, None, None])                     # 쓰고 있는 종가와 1% 넘게 다르면 버린다
-            b = board_bars(s, cal, True)[-1]
-            self.assertEqual(b[:4], (104.0, 110.0, 103.0, 110.0))                              # 장중에는 현재가로 고쳐 쓴다
-            self.assertAlmostEqual(b[4], 5.0)
-            self.assertEqual(board_bars(dict(s, qvol=3.0), cal, True)[-1][4], 3.0)             # 실제 거래된 주식 수를 알면 어림값을 쓰지 않는다
-            s.update(oh={}, close=[1.0, None, None, 2.0], uc=[9.0] * 4)
-            self.assertEqual(board_bars(s, cal, True)[-1][:4], (None, 2.0, 2.0, 2.0))
-            self.assertEqual(board_bars(dict(s, halt=True), cal, True)[-1], None)
+            q = (105.0, 111.0, 104.0, 110.5, 3.0)
+            self.assertEqual(board_bars(dict(s, now=q), cal, 'live')[-1], q)                   # 장중에는 실시간 한 묶음을 그대로 쓴다
+            self.assertEqual(board_bars(s, cal, 'live')[-1], s['oh'][4])                       # 실시간을 못 받으면 야후의 한 묶음. 어림한 거래량은 쓰지 않는다
+            self.assertIsNone(board_bars(dict(s, oh={}), cal, 'live')[-1])
+            self.assertIsNone(board_bars(dict(s, now=q, halt=True), cal, 'live')[-1])
+            self.assertEqual(board_bars(dict(s, now=q), cal, 'done')[-1], (105.0, 111.0, 104.0, 110.0, 3.0))      # 막 끝난 날: 야후가 1% 넘게 다르면 실시간 값에 정규장 종가를 쓴다
+            self.assertEqual(board_bars(dict(s, now=q, uc=[100.0, 101.0, 102.0, 107.5]), cal, 'done')[-1], s['oh'][4])      # 야후 일봉이 맞으면 그것을 쓴다
+            self.assertIsNone(board_bars(dict(s, now=q), cal, None)[-1])                       # 확정된 뒤에는 실시간을 쓰지 않는다
+            x = {'day': '2027-01-04', 'px': 110.0, 'vol': 7.0, 'halt': False, 'ohl': [105.0, 109.0, 104.0]}
+            self.assertEqual(quote_bar(x, '2027-01-04'), (105.0, 110.0, 104.0, 110.0, 7.0))
+            self.assertEqual(quote_bar(dict(x, ohl=[0.0, None, None]), '2027-01-04'), (None, 110.0, 110.0, 110.0, 7.0))
+            self.assertEqual([quote_bar(y, '2027-01-04') for y in (dict(x, day='2026-12-30'), dict(x, vol=0.0), dict(x, halt=True))], [None] * 3)
 
         def test_board_lists(self):
             def bars(*last, n=24, v=1e6):
@@ -3840,6 +3861,7 @@ def self_test():
             day = lambda c, v, o=None: (o or c, max(c, o or c), min(c, o or c), c, v)
             kind = lambda *a: dry_kind(bars(*a), 23)
             self.assertEqual(kind(day(10500.0, 2e6), day(10450.0, 6e5, 10550.0)), 'pre')           # 전날 2배로 늘었다가 30%로 줄고 음봉, 등락 -0.5%
+            self.assertEqual(kind(day(11000.0, 2e6), (None, 11000.0, 11000.0, 11000.0, 5e5)), None)      # 시가를 모르면 전조인지 가릴 수 없다
             self.assertEqual(kind(day(10500.0, 2e6), day(10450.0, 6e5, 10400.0)), 'rest')          # 양봉이면 전조가 아니다
             self.assertEqual(kind(day(10500.0, 1.9e6), day(10450.0, 5e5, 10550.0)), 'rest')        # 전날 거래량이 2배에 못 미친다
             self.assertEqual(kind(day(11000.0, 2e6), day(11200.0, 6e5)), 'hold')
@@ -3883,7 +3905,8 @@ def self_test():
             del a['flow'][6]                                         # 하루가 빠진 기업은 두 기간 모두에서 뺀다
             P['calc'] = [{'id': 's', 'fm': [a, b]}, {'id': 'u', 'fm': [a, a, b]}]
             self.assertEqual(board_money(P, [a, b, c, d])['ind'], [['s', 5.0, 0.0]])
-            self.assertEqual(board_money(P, [dict(b, halt=True)])['counts']['total'], 0)
+            self.assertEqual(board_money(dict(P, stop={'B'}), [b])['counts']['total'], 0)
+            self.assertEqual(board_money(dict(P, stop={'B'}), [a, b])['ind'], [])              # 거래가 멈춘 기업은 업종 수급에서도 뺀다
 
         def test_board_view(self):
             n = BOARD_BARS
@@ -3915,7 +3938,7 @@ def self_test():
                 G = st('G', [(10000.0, 13000.0, 10000.0, 13000.0, 2e6), (14000.0, 14000.0, 14000.0, 14000.0, 2e6)])
                 v = uni + [E, H, G]
                 Q = dict(P, bars={s['code']: board_bars(s, cal, False) for s in v})
-                Q['bars']['H'] = Q['bars']['B']
+                Q['bars']['H'], Q['stop'] = Q['bars']['B'], {'H'}
                 Q['bars']['G'] = Q['bars']['G'][:-1] + [(14000.0, 20000.0, 14000.0, 20000.0, 2e6)]      # 시가는 맞고 종가가 하루 제한폭을 넘는 오염된 값
                 w = board_view(C(), Q, [{'id': '1', 'name': '은행'}], v, {}, False)
             finally:
@@ -3925,7 +3948,9 @@ def self_test():
             self.assertEqual(x['past'][0], [dash(cal[-1]), []])
             self.assertEqual((z['past'][0], y['past'][0]), ([dash(cal[-2]), [['A', 7.7, None]]],) * 2)      # 장중에는 다음 날 종가를 비우고, 오늘 상한가를 지난 상한가에 넣지 않는다
             self.assertEqual((w['limit'], [c[0] for c in w['past'][1][1]]), (['E'], ['A', 'G']))      # E는 어제 500억원에 못 미쳐 어제 목록에 없다
-            self.assertNotIn('H', w['close'])                                                         # 거래가 멈춘 기업
+            self.assertNotIn('H', w['close'])                                                         # 거래가 멈춘 기업은 지금 목록에서 빼고
+            self.assertIn('H', [r[0] for r in w['gap']['rows']])                                      # 아침 갭에는 남긴다
+            self.assertEqual(w['gap']['close'], [0.0, 2, 2])                                          # 어제 후보는 B와 H. A·E·G는 상한가, C는 기관 순매도, D는 재무 미달
             self.assertIn(['G', ['limit'], 7.7, None], w['gap']['rows'])                              # 종가가 이상해도 시가는 남는다
             self.assertIn('G', w['facts'])
             self.assertEqual(x['past'][1], [dash(cal[-2]), [['A', 7.7, -5.0]]])                        # 상한가 다음 날 시가와 종가
@@ -4084,6 +4109,7 @@ def self_test():
             self.assertEqual(run((15, 35), {'datas': [{'marketStatus': 'CLOSE', 'localTradedAt': '2027-01-04T15:30:01+09:00'}]}), (True, 20270104))
             self.assertEqual(run((9, 37), {'datas': [{'marketStatus': 'PREOPEN', 'localTradedAt': '2027-01-04T09:37:00+09:00'}]}), (False, 20270103))
             self.assertEqual(run((9, 37), None), (False, 20270103))
+            self.assertEqual(run((9, 37), {'datas': [{'marketStatus': 'CLOSE', 'localTradedAt': '2027-01-04T09:30:00+09:00'}]}), (False, 20270103))
             self.assertEqual(run((11, 0), None), (True, 20270104))               # 확인하지 못하면 시각만으로 판단한다
             self.assertEqual(run((15, 52), shut), (False, 20270104))
 

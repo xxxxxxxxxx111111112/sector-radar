@@ -149,12 +149,12 @@ def build(data, out, repo='', force=False, prev=None):
         owner, name = repo.split('/')
         url, git = 'https://{}.github.io/{}/'.format(owner.lower(), name), 'https://github.com/' + repo
     stamp = re.sub(r'\D', '', data['generatedAtKst'])
-    today = sm.ymd(sm.now_kst())
-    cfg = {'static': True, 'stamp': stamp, 'schedule': times, 'holidays': sorted(h for h in sm.KRX_HOLIDAYS if h >= today)}
+    today, app = sm.ymd(sm.now_kst()), hashlib.sha256(page.encode('utf-8')).hexdigest()[:10]      # app: 화면 코드의 판. 바뀌면 열어 둔 화면이 다시 연다
+    cfg = {'static': True, 'stamp': stamp, 'app': app, 'schedule': times, 'holidays': sorted(h for h in sm.KRX_HOLIDAYS if h >= today)}
     if git:
         cfg.update(repoUrl=git, workflowUrl='{}/actions/workflows/{}'.format(git, WORKFLOW))
     files = {'index.html': index_page(page, cfg, url), '404.html': not_found(url), 'data.json': sm.dump_json(pub), 'icon.svg': svg(),
-             'version.json': json.dumps({'generatedAtKst': data['generatedAtKst'], 'tradeDay': data['tradeDay'], 'stamp': stamp}),
+             'version.json': json.dumps({'generatedAtKst': data['generatedAtKst'], 'tradeDay': data['tradeDay'], 'stamp': stamp, 'app': app}),
              'manifest.webmanifest': json.dumps({'name': NAME, 'short_name': '주도업종', 'description': DESC, 'lang': 'ko', 'start_url': './', 'scope': './', 'display': 'standalone', 'background_color': '#ffffff', 'theme_color': '#ffffff',
                                                  'icons': [{'src': 'icon-{}.png'.format(n), 'sizes': '{0}x{0}'.format(n), 'type': 'image/png', 'purpose': p} for n in (192, 512) for p in ('any', 'maskable')]}, ensure_ascii=False)}
     files.update({'icon-{}.png'.format(n): png(n) for n in (180, 192, 512)})
