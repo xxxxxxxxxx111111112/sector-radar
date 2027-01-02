@@ -11,6 +11,7 @@ GitHub Actions 안에서는 GITHUB_REPOSITORY로 사이트 주소와 저장소 �
 import argparse
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -64,10 +65,29 @@ def svg():
         c(*BG), ''.join('<rect x="{}" y="{}" width="{}" height="{}" fill="{}"/>'.format(a, b, x - a, y - b, c(*k)) for a, b, x, y, k in BARS))
 
 
-def with_csp(page):
+# 관심 목록 연동에 쓰는 구글 주소. 설정이 없으면 보안 정책에도 넣지 않는다
+SYNC_HOSTS = ['https://identitytoolkit.googleapis.com', 'https://securetoken.googleapis.com', 'https://firestore.googleapis.com']
+SYNC_FORM = {'key': r'AIza[\w-]{35}', 'project': r'[a-z][a-z0-9-]{4,40}', 'client': r'\d+-[a-z0-9]+\.apps\.googleusercontent\.com'}
+
+
+def sync_conf(text):
+    """관심 목록 연동 설정(Firebase 웹 설정 가운데 공개해도 되는 세 값). 비었거나 형식이 다르면 None이고, 그때는 연동 없이 만든다."""
+    try:
+        v = json.loads(text) if text and text.strip() else None
+    except ValueError:
+        v = {}
+    if v is None:
+        return None
+    if not isinstance(v, dict) or any(not re.fullmatch(f, str(v.get(k, ''))) for k, f in SYNC_FORM.items()):
+        print('[주의] 관심 목록 연동 설정의 형식이 달라 연동 없이 만듭니다', file=sys.stderr)
+        return None
+    return {k: v[k] for k in SYNC_FORM}
+
+
+def with_csp(page, hosts=()):
     """페이지 안 스크립트의 지문을 적은 보안 정책을 넣는다. 지문이 다른 스크립트는 브라우저가 실행하지 않는다."""
     s = ' '.join("'sha256-{}'".format(base64.b64encode(hashlib.sha256(x.encode('utf-8')).digest()).decode()) for x in re.findall(r'<script>(.*?)</script>', page, re.S))
-    policy = "default-src 'none'; script-src {}; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'".format(s or "'none'")
+    policy = "default-src 'none'; script-src {}; style-src 'unsafe-inline'; img-src 'self' data:; connect-src {}; manifest-src 'self'; base-uri 'none'; form-action 'none'".format(s or "'none'", ' '.join(["'self'", *hosts]))
     return page.replace('<!--CSP-->', '<meta http-equiv="Content-Security-Policy" content="{}">'.format(policy), 1)
 
 
@@ -81,7 +101,7 @@ def index_page(page, cfg, url):
     if url:
         head += ['<link rel="canonical" href="{}">'.format(e(url)), '<meta property="og:url" content="{}">'.format(e(url)), '<meta property="og:image" content="{}icon-512.png">'.format(e(url))]
     head.append('<script>window.SECTOR_MUSE_CONFIG={};</script>'.format(sm.js_embed(cfg)))
-    return with_csp(page.replace('<!--HEAD-->', '\n'.join(head), 1))
+    return with_csp(page.replace('<!--HEAD-->', '\n'.join(head), 1), SYNC_HOSTS if cfg.get('sync') else ())
 
 
 def not_found(url):
@@ -132,7 +152,7 @@ def problems(d, prev=None):
     return out
 
 
-def build(data, out, repo='', force=False, prev=None):
+def build(data, out, repo='', force=False, prev=None, sync=None):
     bad = problems(data, prev)
     if bad and not force:
         raise SystemExit('사이트를 만들지 않았습니다: ' + ' / '.join(bad))
@@ -153,6 +173,8 @@ def build(data, out, repo='', force=False, prev=None):
     cfg = {'static': True, 'stamp': stamp, 'app': app, 'schedule': times, 'holidays': sorted(h for h in sm.KRX_HOLIDAYS if h >= today)}
     if git:
         cfg.update(repoUrl=git, workflowUrl='{}/actions/workflows/{}'.format(git, WORKFLOW))
+    if sync:
+        cfg['sync'] = sync
     files = {'index.html': index_page(page, cfg, url), '404.html': not_found(url), 'data.json': sm.dump_json(pub), 'icon.svg': svg(),
              'version.json': json.dumps({'generatedAtKst': data['generatedAtKst'], 'tradeDay': data['tradeDay'], 'stamp': stamp, 'app': app}),
              'manifest.webmanifest': json.dumps({'name': NAME, 'short_name': '주도업종', 'description': DESC, 'lang': 'ko', 'start_url': './', 'scope': './', 'display': 'standalone', 'background_color': '#ffffff', 'theme_color': '#ffffff',
@@ -185,6 +207,19 @@ def self_test():
             for x in s:
                 self.assertIn(base64.b64encode(hashlib.sha256(x.encode()).digest()).decode(), p.split('script-src')[1].split(';')[0])
             self.assertNotIn('\r', p)
+
+        def test_sync_conf(self):
+            v = {'key': 'AIza' + 'x' * 35, 'project': 'radar-1a2b', 'client': '123-abc.apps.googleusercontent.com'}
+            self.assertEqual(sync_conf(json.dumps(dict(v, appId='버림'))), v)
+            self.assertEqual([sync_conf(x) for x in (None, '', ' ')], [None] * 3)
+            old, sys.stderr = sys.stderr, io.StringIO()
+            try:
+                self.assertEqual([sync_conf(x) for x in ('{', '[]', '{}', json.dumps(dict(v, client='evil.example.com')), json.dumps(dict(v, project='a/../b')))], [None] * 5)
+                self.assertEqual(sys.stderr.getvalue().count('주의'), 5)
+            finally:
+                sys.stderr = old
+            on, off = [index_page('<head><!--HEAD--></head>', c, '').split('connect-src ')[1].split(';')[0] for c in ({'sync': v}, {})]
+            self.assertEqual((on, off), (' '.join(["'self'"] + SYNC_HOSTS), "'self'"))
 
         def test_png(self):
             b = png(180)
@@ -235,7 +270,11 @@ def main():
         return 0
     with open(a.data, encoding='utf-8') as f:
         data = json.load(f)
-    size = build(data, a.out, a.repo, a.force, sm.read_json(a.prev) if a.prev else None)
+    conf, p = os.environ.get('SYNC_CONFIG', ''), os.path.join(HERE, 'sync.json')      # 깃허브에서는 저장소 변수, 내 컴퓨터에서는 올리지 않는 sync.json
+    if not conf and os.path.exists(p):
+        with open(p, encoding='utf-8-sig') as f:
+            conf = f.read()
+    size = build(data, a.out, a.repo, a.force, sm.read_json(a.prev) if a.prev else None, sync_conf(conf))
     print('{} 계산분으로 사이트를 만들었습니다: {}'.format(data['generatedAtKst'], ', '.join('{} {:,}B'.format(k, v) for k, v in size.items())))
     return 0
 

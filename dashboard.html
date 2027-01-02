@@ -336,11 +336,30 @@ function build(d){
 }
 const D=()=>S.d;
 const lk=(t,id)=>`#${S.base}~${t}${encodeURIComponent(id)}`;
-const stars=()=>{ try{ const v=JSON.parse(localStorage.getItem('radarWatch')||'[]'); return Array.isArray(v)?v.map(String):[]; }catch(e){ return []; } };
-/* 관심 저장. on이면 at 자리(없으면 맨 뒤)에 넣고, 아니면 뺀다. 열려 있는 별과 관심 화면도 바로 고친다 */
+/* 관심 목록. radarStars {번호:[마지막으로 바꾼 때, 담음 1 뺌 0, 담은 때]}. 뺀 것도 기록으로 남긴다.
+   기기나 탭끼리는 항목마다 나중에 한 일이 이기게 합친다. 몇 번을 어떤 순서로 합쳐도 결과가 같고, 기록이 없는 항목은 뺀 것이 아니라 모르는 것으로 본다 */
+const IDS=/^[sit]\w{1,12}$/,okM=v=>Array.isArray(v)&&v.length===3&&v.every(x=>Number.isSafeInteger(x)&&x>=0)&&v[0]<4e12&&v[1]<2;
+const clean=o=>{ const m=Object.create(null); if(o&&typeof o==='object'&&!Array.isArray(o)) Object.keys(o).sort().forEach(k=>{ if(IDS.test(k)&&okM(o[k])) m[k]=o[k]; }); return m; };
+/* 저장된 기록. 예전 형식(radarWatch, 번호만 적은 목록)은 바꾼 때를 모르므로 0으로 둔다 */
+const disk=()=>{ const o=load('radarStars',null); if(o&&!Array.isArray(o)) return clean(o); const v=load('radarWatch',[]); return clean(Object.fromEntries((Array.isArray(v)?[...new Set(v.map(String))]:[]).map((x,i)=>[x,[0,1,i]]))); };
+const stars=()=>{ const m=marks(); return Object.keys(m).filter(k=>m[k][1]).sort((a,b)=>m[a][2]-m[b][2]||(a<b?-1:1)); };
+const win=(a,b)=>!a?b:!b?a:a[0]!==b[0]?(a[0]>b[0]?a:b):a[1]!==b[1]?(a[1]?a:b):a[2]<=b[2]?a:b;
+const mix=(a,b)=>{ const m=Object.create(null); [...new Set([...Object.keys(a),...Object.keys(b)])].sort().forEach(k=>{ m[k]=win(a[k],b[k]); }); return m; },alike=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+const put=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
+/* kept는 이 탭이 본 기록. 다른 탭이 같은 순간에 저장해 덮어쓰더라도, 저장이 바뀌었다는 알림(storage)을 받으면 heal이 빠진 것을 다시 채운다 */
+let kept=Object.create(null);
+const marks=()=>kept=mix(disk(),kept);
+const store=m=>{ if(!Object.values(m).every(okM)) throw Object.assign(new Error('시각'),{clock:true}); put('radarStars',m); kept=clean(m); };
+const heal=()=>{ const m=marks(); if(!alike(m,disk())) try{ store(m); later(); }catch(e){} };
+const cant=e=>toast(e.clock?'저장하지 못했습니다. 기기의 날짜와 시각이 맞는지 확인해 주세요.':'이 브라우저에서는 관심 목록을 저장할 수 없습니다.');
+/* 담거나 뺀다. 시계가 늦은 기기에서도, 이미 본 기록보다는 나중이 되게 적는다. back이면 빼기 전 자리로 되돌린다 */
+function setStar(ids,on,back){
+  const m={...marks()}; let t=Date.now(); Object.values(m).forEach(v=>{ if(v[0]>=t) t=v[0]+1; });
+  ids.forEach((id,i)=>{ const o=m[id]; m[id]=[t,on?1:0,on&&!(back&&o)?t+i:o?o[2]:0]; }); store(m); later();
+}
+/* 별 하나를 담거나 뺀다. at이 있으면 되돌리기라 원래 자리로 간다. 열려 있는 별과 관심 화면도 바로 고친다 */
 function keep(id,on,at){
-  const w=stars().filter(x=>x!==id); if(on) w.splice(at==null?w.length:at,0,id);
-  try{ localStorage.setItem('radarWatch',JSON.stringify(w)); }catch(x){ toast('이 브라우저에서는 관심 목록을 저장할 수 없습니다.'); return false; }
+  try{ setStar([id],on,at!=null); }catch(x){ cant(x); return false; }
   if(S.view==='watch'&&S.d){ const y=scrollY; render(); scrollTo(0,y); if(!S.sheet) $('main').focus({preventScroll:true}); }
   document.querySelectorAll(`.star[data-id="${CSS.escape(id)}"]`).forEach(b=>{ b.setAttribute('aria-pressed',String(on)); b.setAttribute('aria-label',b.getAttribute('aria-label').replace(/(추가|해제)$/,on?'해제':'추가')); });
   return true;
@@ -668,7 +687,7 @@ function vWatch(){
   const w=stars(),rows=w.filter(x=>x[0]==='s').map(x=>S.ix.row.get(x.slice(1))).filter(Boolean),I=w.filter(x=>x[0]==='i').map(x=>S.ix.ind.get(x.slice(1))).filter(Boolean),T=w.filter(x=>x[0]==='t').map(x=>S.ix.th.get(x.slice(1))).filter(Boolean),lost=w.filter(x=>x[0]==='s'&&!S.ix.row.has(x.slice(1))).length;
   const add=S.view==='watch'&&S.arg?[...new Set(S.arg.split(',').filter(x=>/^[sit]\w{1,12}$/.test(x)))].filter(x=>!w.includes(x)):[];
   const li=(k,a)=>`<table class="t"><thead><tr><th class="tl">${k==='i'?'업종':'테마'}</th>${PER.map(p=>`<th>${p}</th>`).join('')}</tr></thead><tbody>${a.map(x=>`<tr><td class="tl wr"><a href="${lk(k,x.id)}">${esc(k==='i'?nm(x.name):x.name)}</a>${x.leader?' <span class="tag gd">주도</span>':''}</td>${x.r.map(v=>`<td>${pc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
-  return `<section class="sec first"><h1 class="hl">관심 목록</h1><p class="lead">이 기기의 브라우저에만 저장됩니다. 다른 기기에서도 보려면 링크를 복사해 그 기기에서 여세요.</p>
+  return `<section class="sec first"><h1 class="hl">관심 목록</h1><div id="syB">${syncR()}</div>
   ${add.length?`<p class="note">이 링크에 새 관심 항목 ${add.length}개가 있습니다. <button class="btn" data-act="addAll" data-v="${esc(add.join(','))}">내 목록에 추가</button></p>`:''}
   ${w.length?`<div class="ex"><button class="btn" data-act="share">링크 복사</button></div>`:''}</section>
   ${rows.length||!w.length?`<section class="sec"><h2>종목</h2>${rows.length?tbl('watch',rows,['price','r0','r1','r2','f5','sk','osc','cs','hi','cap'],{k:'r0',sec:true}):'<div class="empty"><b>아직 담은 종목이 없습니다.</b>종목, 업종, 테마 옆의 별을 누르면 여기에 모입니다.</div>'}</section>`:''}
@@ -999,6 +1018,90 @@ async function refresh(over){
 }
 async function probe(){ try{ const s=await getJson(API+'status'); S.server=typeof s.state==='string'; return s; }catch(e){ S.server=false; return null; } }
 
+/* ---------- 관심 목록 연동 ---------- */
+/* 구글로 로그인한 기기끼리 관심 목록만 맞춘다. 외부 스크립트는 쓰지 않고, 구글 로그인 화면으로 갔다가 돌아온다.
+   radarSync {rt 로그인 유지 표, uid, mail, sid 로그인할 때마다 바뀌는 번호}는 로그인과 끄기만 바꾼다. 중간에 새로 받은 표는 radarRt {sid, rt}에
+   따로 적어, 다른 탭에서 끈 연동이 다시 켜지지 않게 한다. 다른 페이지 안에 끼워진 화면에서는 켜지 않는다 */
+const inF=top!==self,SY=CFG.static&&!inF&&CFG.sync||null,sy={t:'',x:0,sid:'',job:null,more:false,msg:'',at:0,timer:0};
+const acct=()=>{ const a=load('radarSync',null),r=load('radarRt',null); return a&&a.uid&&a.sid?r&&r.sid===a.sid?{...a,rt:r.rt}:a:null; };
+const turn=(a,rt)=>{ put('radarRt',{sid:a.sid,rt}); if((acct()||{}).sid!==a.sid) localStorage.removeItem('radarRt'); };
+async function api(u,o){
+  let r,j=null; try{ r=await fetch(u,Object.assign({cache:'no-store',credentials:'omit',referrerPolicy:'strict-origin-when-cross-origin'},o)); }catch(e){ throw Object.assign(new Error('연결 안 됨'),{net:true}); }
+  try{ j=await r.json(); }catch(e){} if(r.ok&&j) return j;
+  const x=j&&j.error||{}; throw Object.assign(new Error('HTTP '+r.status),{status:r.status,code:`${x.status||''} ${x.message||''}`,tag:(/^[A-Z_]{5,}/.exec(x.message)||[x.status||r.status])[0]});
+}
+const hex=a=>[...a].map(b=>b.toString(16).padStart(2,'0')).join(''),rand=()=>hex(crypto.getRandomValues(new Uint8Array(16))),sha=async s=>hex(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s)))),home=()=>location.origin+location.pathname.replace(/index\.html$/,'');
+const shelf=uid=>`https://firestore.googleapis.com/v1/projects/${SY.project}/databases/(default)/documents/watch/${encodeURIComponent(uid)}`;
+const pick_=(uid,t)=>api(shelf(uid),{headers:{Authorization:'Bearer '+t}}).catch(e=>{ if(e.status===404) return null; throw e; });
+/* 서버에 적힌 기록. 하나라도 읽지 못하면 빈 것으로 여기지 않고 멈춘다(덮어쓰지 않는다) */
+const book=d=>{
+  const f=d&&d.fields&&d.fields.marks; if(!f) return clean(null); let o=null; try{ o=JSON.parse(f.stringValue); }catch(e){}
+  const m=clean(o); if(!o||typeof o!=='object'||Array.isArray(o)||Object.keys(o).length!==Object.keys(m).length) throw Object.assign(new Error('형식'),{odd:true}); return m;
+};
+async function login(){
+  try{ const state=rand(),raw=rand(),nonce=await sha(raw); put('radarLogin',{state,raw,at:Date.now()});
+    location.assign('https://accounts.google.com/o/oauth2/v2/auth?'+new URLSearchParams({client_id:SY.client,redirect_uri:home(),response_type:'id_token',scope:'openid email',state,nonce,prompt:'select_account'})); }
+  catch(e){ toast('이 브라우저에서는 로그인할 수 없습니다.'); }
+}
+function logout(){ clearTimeout(sy.timer); try{ ['radarSync','radarRt','radarLogin'].forEach(k=>localStorage.removeItem(k)); }catch(e){} Object.assign(sy,{t:'',sid:'',at:0,msg:'',timer:0,more:false}); synced(); toast(acct()?'연동을 끄지 못했습니다. 브라우저 설정에서 이 사이트의 저장 데이터를 지워 주세요.':'연동을 껐습니다. 이 기기의 목록은 그대로 남습니다.'); }
+/* 구글에서 돌아온 주소. 표가 주소창과 방문 기록에 남지 않게 먼저 지우고, 이 기기가 보낸 요청의 답인지 확인한다.
+   목록을 읽을 수 있는 계정인지까지 본 다음에만 로그인을 저장한다 */
+function landed(){
+  const p=new URLSearchParams(location.hash.slice(1)); if(!p.has('id_token')&&!(p.has('error')&&p.has('state'))) return null;
+  history.replaceState({d:0},'','#watch'); if(!SY) return null; const w=load('radarLogin',{}),was=(acct()||{}).sid;
+  return (async()=>{
+    try{
+      if(!w.state||p.get('state')!==w.state||Date.now()-w.at>18e5) return toast('로그인 시간이 지났습니다. 다시 로그인해 주세요.');
+      localStorage.removeItem('radarLogin'); if(p.has('error')) return toast('로그인하지 않았습니다.');
+      const t=p.get('id_token'),c=JSON.parse(atob(t.split('.')[1].replace(/-/g,'+').replace(/_/g,'/'))); if(c.nonce!==await sha(w.raw)||c.aud!==SY.client) throw new Error('NONCE');
+      const r=await api('https://identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key='+encodeURIComponent(SY.key),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({postBody:new URLSearchParams({id_token:t,providerId:'google.com',nonce:w.raw}).toString(),requestUri:'http://localhost',returnSecureToken:true})});
+      if(!r.idToken||!r.refreshToken||!r.localId||!(r.expiresIn>0)) throw new Error('ANSWER'); await pick_(r.localId,r.idToken);
+      if((acct()||{}).sid!==was) return toast('다른 창에서 로그인 상태가 바뀌었습니다. 다시 로그인해 주세요.');
+      const sid=rand(); put('radarSync',{rt:r.refreshToken,uid:r.localId,mail:r.email||'',sid}); Object.assign(sy,{t:r.idToken,x:Date.now()+(r.expiresIn-300)*1e3,sid,msg:''});
+    }catch(e){ toast(e.net?'인터넷 연결을 확인하고 다시 로그인해 주세요.':e.status===403?'이 계정은 쓸 수 없습니다. 사이트 주인의 구글 계정으로 로그인해 주세요.':`로그인하지 못했습니다(${e.tag||e.message}).`,'',null,9000); }
+  })();
+}
+async function token(a,live){
+  if(sy.t&&sy.sid===a.sid&&Date.now()<sy.x) return sy.t;
+  const r=await api('https://securetoken.googleapis.com/v1/token?key='+encodeURIComponent(SY.key),{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'refresh_token',refresh_token:a.rt}).toString()}).catch(e=>{
+    if(live()&&/TOKEN_EXPIRED|USER_DISABLED|USER_NOT_FOUND|INVALID_REFRESH_TOKEN/.test(e.code)){ turn(a,''); toast('관심 목록 연동 로그인이 풀렸습니다.','다시 로그인',login,9000); } throw e; });
+  if(live()){ Object.assign(sy,{t:r.id_token,x:Date.now()+(r.expires_in-300)*1e3,sid:a.sid}); if(r.refresh_token&&r.refresh_token!==a.rt) turn(a,r.refresh_token); } return r.id_token;
+}
+/* 저장된 기록을 받아 이 기기의 기록과 합치고, 다르면 올린다. 그 사이 다른 기기가 먼저 올렸으면 서버가 거절하므로 다시 받아 합친다.
+   기다리는 동안 연동을 끄거나 다시 로그인했으면 거기서 멈춘다 */
+async function pull(){
+  const a=acct(),live=()=>{ const b=acct(); return !!b&&!!b.rt&&b.sid===a.sid; },on=()=>{ if(!live()) throw Object.assign(new Error('꺼짐'),{off:true}); };
+  for(let k=0;k<5;k++){
+    on(); const t=await token(a,live); on(); const d=await pick_(a.uid,t); on();
+    const far=book(d),all=mix(marks(),far),was=stars().join();
+    if(!alike(all,disk())){ store(all); if(stars().join()!==was) paint(); } if(d&&alike(all,far)) return;
+    try{ await api(`${shelf(a.uid)}?updateMask.fieldPaths=marks&currentDocument.${d?'updateTime='+encodeURIComponent(d.updateTime):'exists=false'}`,{method:'PATCH',headers:{Authorization:'Bearer '+t,'Content-Type':'application/json'},body:JSON.stringify({fields:{marks:{stringValue:JSON.stringify(all)}}})}); on(); return; }
+    catch(e){ if(!/FAILED_PRECONDITION|ALREADY_EXISTS|ABORTED/.test(e.code)) throw e; }
+  }
+  throw Object.assign(new Error('겹침'),{busy:true});
+}
+function sync(){
+  const a=SY&&acct(); if(!a||!a.rt) return; if(sy.job){ sy.more=true; return; }
+  sy.job=pull().then(()=>{ sy.msg=''; sy.at=Date.now(); },e=>{ if(e.off) return; if(e.status===401) sy.t=''; sy.msg=e.net?'인터넷이 연결되면 다시 맞춥니다.':e.busy?'다른 기기와 겹쳐 잠시 뒤 다시 맞춥니다.':e.odd?'서버에 저장된 목록을 읽지 못해 건드리지 않았습니다. 화면을 새로고침해 보세요.':e.status===403?'이 계정으로는 저장할 수 없습니다. 사이트 주인의 구글 계정인지 확인해 주세요.':e.status===429?'오늘 쓸 수 있는 횟수를 넘겼습니다. 내일 다시 맞춥니다.':`맞추지 못했습니다(${e.tag||'저장 공간'}). 잠시 뒤 다시 해 봅니다.`; })
+    .finally(()=>{ sy.job=null; synced(); if(sy.more){ sy.more=false; sync(); } });
+}
+const later=()=>{ clearTimeout(sy.timer); if(SY) sy.timer=setTimeout(()=>{ sy.timer=0; sync(); },400); };
+function synced(){ const e=$('syB'),h=syncR(); if(e&&e._h!==h){ part('syB',h); e._h=h; } }
+/* 다른 기기나 다른 탭에서 바뀐 목록을 열린 화면에 옮긴다 */
+function paint(){
+  const w=new Set(stars()); if(S.view==='watch'&&S.d){ const y=scrollY; render(); scrollTo(0,y); }
+  document.querySelectorAll('.star').forEach(b=>{ const on=w.has(b.dataset.id); b.setAttribute('aria-pressed',String(on)); b.setAttribute('aria-label',b.getAttribute('aria-label').replace(/(추가|해제)$/,on?'해제':'추가')); });
+}
+function syncR(){
+  if(inF&&CFG.sync) return `<p class="lead">이 화면에서는 구글 로그인을 쓸 수 없습니다. 다른 기기와 맞추려면 <a href="${esc(home())}#watch" target="_blank" rel="noopener noreferrer">사이트를 새 창에서 열어</a> 로그인하세요.</p>`;
+  if(!SY) return '<p class="lead">이 기기의 브라우저에만 저장됩니다. 다른 기기에서도 보려면 링크를 복사해 그 기기에서 여세요.</p>';
+  const a=acct(),d=new Date(sy.at);
+  if(a&&a.rt) return `<p class="lead">구글 계정${a.mail?` ${esc(a.mail)}`:''}으로 로그인한 기기끼리 목록을 맞춥니다.</p><p class="sm${sy.msg?'':' sub'}">${sy.msg?esc(sy.msg)+' 이 기기의 목록은 그대로 있습니다.':sy.at?`${d.getHours()}:${String(d.getMinutes()).padStart(2,'0')}에 맞췄습니다.`:'맞추는 중입니다.'}</p><p style="margin:10px 0"><button class="btn" data-act="logout" data-k="sylo">연동 끄기</button></p>`;
+  if(/KAKAOTALK|NAVER\(inapp|Instagram|FBA[NV]\/| Line\//i.test(navigator.userAgent)) return '<p class="lead">이 기기에만 저장됩니다. 이 앱 안에서는 구글 로그인이 막히니, 크롬이나 사파리에서 이 사이트를 열어 로그인하세요.</p>';
+  return `<p class="lead">${a?'로그인이 풀려 이 기기에만 저장하고 있습니다. 다시 로그인하면 이어서 맞춥니다.':'이 기기에만 저장됩니다. 구글로 로그인하면 휴대폰과 PC의 목록이 자동으로 맞춰집니다. 이 사이트 주인의 계정만 쓸 수 있으니 본인 기기에서만 켜세요.'}</p><p style="margin:12px 0"><button class="btn pri" data-act="login" data-k="syli">구글로 로그인</button></p>`;
+}
+if(SY){ setInterval(()=>{ if(!document.hidden) sync(); },3e4); addEventListener('online',sync); addEventListener('focus',sync); document.addEventListener('visibilitychange',()=>{ if(!document.hidden||sy.timer) sync(); }); }
+
 /* ---------- 이벤트 ---------- */
 const ACT={
   unmine:e=>{ pickS(e.dataset.v,false); back('#rsB .sct input'); },
@@ -1017,13 +1120,14 @@ const ACT={
   more:e=>{ S.sort[e.dataset.t].n+=60; part('t-'+e.dataset.t,tbl(e.dataset.t),true); },
   csv:e=>csv(e.dataset.t),
   star:e=>{ const id=e.dataset.id,at=stars().indexOf(id); if(!keep(id,at<0)) return; if(at<0) toast('관심에 담았습니다.'); else toast('관심에서 뺐습니다.','되돌리기',()=>keep(id,true,at),6000); },
-  addAll:e=>{ try{ localStorage.setItem('radarWatch',JSON.stringify([...new Set([...stars(),...e.dataset.v.split(',')])])); }catch(x){} go('watch',true); toast('관심 목록에 추가했습니다.'); },
+  addAll:e=>{ const w=new Set(stars()); try{ setStar(e.dataset.v.split(',').filter(x=>IDS.test(x)&&!w.has(x)),true); }catch(x){ return cant(x); } go('watch',true); toast('관심 목록에 추가했습니다.'); },
   share:async()=>{ const u=location.href.split('#')[0]+'#watch/'+stars().join(','); try{ await navigator.clipboard.writeText(u); toast('링크를 복사했습니다.'); }catch(e){ prompt('이 링크를 복사하세요.',u); } },
+  login:()=>login(), logout:()=>logout(),
   retry:()=>{ $('main').innerHTML='<p class="empty">자료를 불러오는 중입니다.</p>'; start(); },
   close:()=>shut(), owner:()=>{ say('새 결과가 나오면 이 화면에 자동으로 불러옵니다. 깃허브에서 Run workflow를 누르면 보통 2~4분 걸립니다.'); waitOwner(); }};
 function back(q){ const t=document.querySelector(q); if(t&&document.activeElement===document.body) t.focus({preventScroll:true}); }
 /* 다른 탭에서 고른 것을 덮어쓰지 않게 다시 읽는다 */
-addEventListener('storage',e=>{ if(e.key==='radarSectors') S.sel=null; if(e.key==='radarLines') S.ln=null; });
+addEventListener('storage',e=>{ if(e.key==='radarSectors') S.sel=null; if(e.key==='radarLines') S.ln=null; if(e.key==='radarStars'){ heal(); paint(); } if(e.key==='radarSync'||e.key==='radarRt') synced(); });
 /* 머물 섹터를 고르거나 뺀다 */
 function pickS(id,on){ const c=mine(); on?c.add(id):c.delete(id); save('radarSectors',[...c]); part('rsB',sectorsR()); part('rtB',companiesR()); links(); }
 function shut(){ if(!S.sheet) return; if(S.depth>0){ history.go(-S.depth); setTimeout(()=>{ if(S.sheet){ S.depth=0; go(S.base,true); } },300); } else go(S.base,true); }
@@ -1064,10 +1168,10 @@ async function start(){
       :`<div class="empty"><b>표시할 자료가 없습니다.</b>${esc(e.message)}<br>${S.server?'오른쪽 위 "업데이트"를 누르면 새로 계산합니다(약 30초).':'run_scan.cmd를 실행하거나 dashboard_data.js를 이 파일 옆에 두세요.'}</div>`; }
 }
 (async()=>{
-  S.hash=location.hash.slice(1); render(); let s=null;
+  const back_=landed(); S.hash=location.hash.slice(1); render(); if(back_) await back_; let s=null;
   if(!CFG.static&&!FILE&&typeof CFG.refresh!=='function') s=await probe();
   $('bSet').hidden=!(S.server||typeof CFG.refresh==='function');
-  await start();
+  await start(); sync();
   if(s&&s.state==='running') follow();
 })();
 </script>

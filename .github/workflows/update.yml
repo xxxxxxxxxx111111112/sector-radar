@@ -79,6 +79,8 @@ jobs:
 
       - name: 사이트 만들기
         if: steps.day.outputs.run == 'true'
+        env:
+          SYNC_CONFIG: ${{ vars.SYNC_CONFIG }}     # 관심 목록 연동 설정. 없어도 된다
         run: python build_site.py --data out/dashboard_data.json --out site --prev prev.json
 
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
