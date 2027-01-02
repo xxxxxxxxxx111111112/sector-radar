@@ -24,7 +24,7 @@ import sector_muse as sm  # noqa: E402
 
 WORKFLOW = 'update.yml'
 NAME = '주도업종 레이더'
-DESC = '시황, 추세가 있는 섹터, 기업의 수급과 이동평균선, 주도업종과 테마를 한 화면에서 봅니다. 공개 데이터로 계산합니다.'
+DESC = '시황, 추세가 있는 섹터, 기업의 수급과 이동평균선, 주도업종과 테마, 종가 후보와 상한가 목록을 한 화면에서 봅니다. 공개 데이터로 계산합니다.'
 # 공개 파일에 있으면 안 되는 항목: 증권사 추정치·목표주가·리포트, 재무 금액, 테마 전체 구성, 내부 진단값
 BANNED = {'fy', 'target', 'opinion', 'analysts', 'brokers', 'targetUps30d', 'targetDowns30d', 'reports', 'summary', 'op', 'ni', 'debtRatio', 'reserveRatio', 'm', 'ic', 'top', 'byHost', 'failedSamples', 'samples'}
 CORE, MAX_CORE_FAIL = 'm.stock.naver.com', 0.08

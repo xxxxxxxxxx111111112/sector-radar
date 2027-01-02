@@ -899,7 +899,7 @@ def repair_universe(ctx, pool, cal, live):
     def again(s):
         t = dict(s)        # 1·2단계가 쓰는 칸은 건드리지 않는다
         load_bars(ctx, t, cal, live, {d: (c, 0.0) for d, c in zip(cal, s['uc']) if c})
-        s['thin'] = t.get('thin')
+        s['thin'], s['oh'] = t.get('thin'), t.get('oh')
         return t['close']
     for s, c in zip(bad, ctx.pmap(again, bad[:FILL_MAX], 14)):
         if c and any(c):
@@ -995,7 +995,8 @@ def traded(base):
 
 def load_bars(ctx, st, cal, live=False, base=None):
     """정규장 종가를 거래일 달력에 맞춘다. 야후가 주 소스이고, 부실할 때만 네이버 일봉과 대조해 바로잡는다. base는 야후 일괄 시세 {날짜: (종가, 거래량)}로, 종목별 응답에 없는 날에 먼저 쓴다."""
-    y = parse_yahoo(ctx.fetch_json(yahoo_url(st, cal), label='야후 일봉 ' + st['name']) or {})
+    j = ctx.fetch_json(yahoo_url(st, cal), label='야후 일봉 ' + st['name']) or {}
+    y, st['oh'] = parse_yahoo(j), parse_ohlc(j, cal[-BOARD_BARS:][0])
     if 0 < len(y) < 5:      # 최근 상장 종목은 응답에 마지막 날만 담겨 올 때가 있다. 다른 서버에 기간으로 다시 묻는다
         y = {**parse_yahoo(ctx.fetch_json(yahoo_url(st, cal).replace('query1.', 'query2.').split('?')[0] + '?range=1y&interval=1d', label='야후 일봉 ' + st['name']) or {}), **y}
     y = {**traded(base), **y} if y else dict(base or {})
@@ -2186,6 +2187,259 @@ def public_chart(c):
 
 
 # =====================================================================
+# 통합 투자: 종가 후보, 상한가·거래량, 거래량 급감, 아침 갭, 수급 전환
+# =====================================================================
+# 고르는 숫자는 사용자의 뮤즈 "통합 투자 대시보드" 기준을 그대로 쓴다. 성적을 보고 바꾸지 않는다.
+BOARD_BARS = 65                    # 목록을 만드는 데 필요한 일봉 거래일 수
+LIMIT_UP, BIG_VOL = 29.0, 1e7      # 상한가로 보는 종가 등락률(%), 거래량 목록의 하한(주)
+DRY_RATE, DRY_VALUE = 30.0, 50.0   # 거래량 급감: 전 거래일 대비(%), 전 거래일 거래대금 하한(억원)
+CLOSE_VALUE = 100.0                # 종가 후보의 거래대금 하한(억원)
+TURN_CAP = 1000.0                  # 수급 전환에서 보는 최소 시가총액(억원)
+GAP_LOOK, REC_DAYS, LIMIT_DAYS = 59, 20, 14      # 종목별 시가 갭을 되짚는 횟수, 목록별 아침 성적 일수, 상한가 지난 목록 일수
+BOARD_RULES = {'limit': LIMIT_UP, 'bigVol': BIG_VOL / 1e4, 'dryRate': DRY_RATE, 'dryValue': DRY_VALUE, 'closeValue': CLOSE_VALUE, 'turnCap': TURN_CAP, 'gapLook': GAP_LOOK, 'recDays': REC_DAYS}
+# 과거 시험(2027-01-02, 따로 짠 두 코드로 계산해 일치). [왕복 비용 0.23%를 뺀 평균 %, 같은 날 비교군과의 차이 %p]. o로 시작하면 다음 날 시가에 산 경우. 하루치를 먼저 평균하고 그 값을 모든 날에 걸쳐 평균했다.
+# upGap은 비용을 뺀 하루 평균이 플러스였던 날의 비율(%), trim은 가장 좋았던 1%를 뺀 평균, turn은 수급이 확정된 다음 거래일 종가에 산 경우.
+BOARD_CHECK = {
+    'from': '2018-01', 'to': '2026-12', 'cost': 0.23,
+    'pre': {'n': 7661, 'gap': [-0.08, -0.02], 'd1': [-0.40, -0.13], 'd5': [-0.51, -0.13], 'd20': [-0.88, -0.25]},
+    'hold': {'n': 3507, 'gap': [0.35, 0.41], 'd1': [-0.27, 0.00], 'd5': [-1.06, -0.66], 'd20': [-1.91, -1.25], 'upGap': 38.6, 'trimGap': 0.04},
+    'fall': {'n': 9416, 'gap': [0.03, 0.09], 'd1': [-0.23, 0.04], 'd5': [-0.81, -0.45], 'd20': [-1.97, -1.35]},
+    'rest': {'n': 51903, 'gap': [-0.07, -0.01], 'd1': [-0.51, -0.24], 'd5': [-0.63, -0.27], 'd20': [-1.47, -0.75]},
+    'limit': {'n': 8455, 'o1': [-2.96, -2.65], 'o5': [-5.56, -5.36], 'o20': [-8.74, -9.01]},
+    'vol': {'n': 29528, 'gap': [0.04, 0.16], 'd1': [-0.46, -0.26], 'd5': [-1.44, -1.35], 'd20': [-2.73, -2.95]},
+    'close': {'n': 62800, 'from': '2022-02', 'gap': [-0.06, -0.06], 'd1': [-0.22, 0.07], 'd5': [-0.28, 0.28], 'd20': [0.05, 1.18], 'trim20': -0.81},
+    'turn': {'n': 288826, 'from': '2022-02', 'd1': [-0.21, -0.01], 'd5': [-0.11, -0.00], 'd20': [0.10, -0.02]}}
+
+
+def parse_ohlc(j, since):
+    """야후 일봉 {날짜: (시가, 고가, 저가, 종가, 거래량)}. since 이후, 거래가 있던 날만."""
+    out = {}
+    try:
+        r = j['chart']['result'][0]
+        q = r['indicators']['quote'][0]
+        for ts, *v in zip(r['timestamp'], q['open'], q['high'], q['low'], q['close'], q['volume']):
+            d = ymd(datetime(1970, 1, 1) + timedelta(seconds=ts, hours=9))
+            if d >= since and all(v) and min(v) > 0:
+                o, h, l, c, n = [float(x) for x in v]
+                out[d] = (o, max(o, h, l, c), min(o, h, l, c), c, n)
+    except (KeyError, IndexError, TypeError):
+        pass
+    return out
+
+
+def board_bars(s, cal, now):
+    """달력의 마지막 BOARD_BARS일에 맞춘 일봉 목록. 없는 날과 믿기 어려운 날은 None. now: 마지막 날이 장중이거나 방금 끝나 야후 일봉이 덜 찼을 수 있는가.
+
+    이미 쓰고 있는 종가와 1% 넘게 다른 일봉은 권리락 처리 등이 어긋난 것으로 보고 버린다.
+    """
+    oh, c, out = s.get('oh') or {}, s['close'] if s.get('close') and s['close'][-1] else s['uc'], []
+    for d, x in list(zip(cal, c))[-BOARD_BARS:]:
+        b = oh.get(d)
+        if x and d == cal[-1] and now and not s['halt'] and s['val'] > 0:
+            b = (b[0] if b else None, max(b[1], x) if b else x, min(b[2], x) if b else x, x, s.get('qvol') or max(b[4] if b else 0.0, s['val'] * 1e8 / s['quote']))
+        elif not x or not b or abs(b[3] / x - 1) > 0.01:
+            b = None
+        out.append(b)
+    return out
+
+
+def bar_move(b, i, k=3):
+    """i번째 날 값(k: 0 시가, 1 고가, 3 종가)이 전 거래일 종가에서 몇 % 움직였나. 하루 가격제한폭을 넘으면 None."""
+    if i < 1 or not b[i] or not b[i - 1] or not b[i][k]:
+        return None
+    x = b[i][k] / b[i - 1][3] - 1
+    return round(x * 100, 7) if abs(x) <= DAILY_LIMIT else None      # 꼭 1%인 값이 소수 오차로 경계를 넘나들지 않게 한다
+
+
+def bar_value(b, i):
+    """거래대금(억원) 근사: 종가 × 거래량."""
+    return b[i][3] * b[i][4] / 1e8 if i >= 0 and b[i] else 0.0
+
+
+def dry_kind(b, i):
+    """거래량 급감의 갈래. 해당하지 않으면 None. pre 전조, hold 전날 급등·유지, fall 전날 급등·하락, rest 나머지."""
+    r, r0 = bar_move(b, i), bar_move(b, i - 1)
+    if r is None or r0 is None or b[i][4] * 100 > b[i - 1][4] * DRY_RATE or bar_value(b, i - 1) < DRY_VALUE:
+        return None
+    past = [x and x[4] for x in b[max(0, i - 21):i - 1]]
+    if len(past) == 20 and all(past) and b[i - 1][4] >= 2 * mean(past) and b[i][0] and b[i][3] < b[i][0] and -1 <= r <= 1:
+        return 'pre'
+    return 'rest' if r0 < 10 else 'hold' if r >= -1 else 'fall'
+
+
+def inst_run(flow, days):
+    """days(오래된 순)의 마지막 날부터 기관 순매수가 며칠째 이어졌나."""
+    n = 0
+    for d in reversed(days):
+        if d not in flow or flow[d][1] <= 0:
+            break
+        n += 1
+    return n
+
+
+def close_pass(s, b, i, cal):
+    """종가 후보의 시세·수급 조건. i일 종가 기준이고 수급은 그 전 거래일까지만 본다(당일 확정 수급은 저녁에 나온다)."""
+    r, at = bar_move(b, i), len(cal) - BOARD_BARS + i
+    w, f = cal[at - 5:at], s.get('flow') or {}
+    return (r is not None and r < LIMIT_UP and bar_value(b, i) >= CLOSE_VALUE and all(d in f for d in w)
+            and f[w[-1]][1] > 0 and f[w[-2]][1] > 0 and sum(f[d][1] for d in w) > 0)
+
+
+def board_lists(B, i):
+    """i번째 날의 목록 {limit, touch, vol, dry: {종목: 갈래}}. B는 {코드: 일봉 목록}."""
+    out = {'limit': [], 'touch': [], 'vol': [], 'dry': {}}
+    for c, b in B.items():
+        r = bar_move(b, i)
+        if r is None:
+            continue
+        if r >= LIMIT_UP:
+            out['limit'].append(c)
+        elif (bar_move(b, i, 1) or 0) >= LIMIT_UP:
+            out['touch'].append(c)
+        if b[i][4] >= BIG_VOL:
+            out['vol'].append(c)
+        k = dry_kind(b, i)
+        if k:
+            out['dry'][c] = k
+    return out
+
+
+def board_load(ctx, P, uni, live):
+    """통합 투자에 쓸 일봉과 수급을 채운다. 앞 단계에서 이미 받은 것은 다시 묻지 않는다."""
+    cal, P['qvol'] = P['cal'], {}
+    first = cal[-BOARD_BARS:]
+
+    def bars(s):
+        s['oh'] = parse_ohlc(ctx.fetch_json(yahoo_url(s, first), label='야후 일봉(목록) ' + s['name']), first[0])
+    ctx.pmap(bars, [s for s in uni if not s.get('oh') and not s['halt']], 14)
+    hm = now_kst().hour * 100 + now_kst().minute
+    now = live or cal[-1] == ymd(now_kst()) and hm < FLOW_FINAL_HM
+    for c, x in (load_quotes(ctx, [s for s in uni if not s['halt']]) if now else {}).items():      # 오늘 실제로 거래된 주식 수. 없을 때만 거래대금에서 어림한다
+        if x['day'] == dash(cal[-1]):
+            P['qvol'][c] = x['vol']
+    for s in uni:
+        s['qvol'] = P['qvol'].get(s['code'])
+    B = {s['code']: board_bars(s, cal, now) for s in uni}
+    n = BOARD_BARS
+    hot = {c for i in (n - 1, n - 2) for v in board_lists(B, i).values() for c in v}
+    want = [s for s in uni if not s['halt'] and not s.get('flowPages') and (s['cap'] >= TURN_CAP or s['code'] in hot or any(bar_value(B[s['code']], i) >= CLOSE_VALUE for i in range(n - REC_DAYS - 2, n)))]
+
+    def fl(s):
+        return load_flows(ctx, s, 1, P['todayFlowOk'])
+    ctx.pmap(fl, want, 10)
+    P['bars'] = B
+
+
+def board_money(P, uni):
+    """R(외국인+기관 5거래일 순매수 ÷ 시가총액)로 본 업종과, 마이너스에서 플러스로 돌아선 기업."""
+    fd, days = P['flowDays'], P['flowDays'][-10:]
+
+    def ind(v, k):
+        return sum(sum(flow_sums(x, fd[len(fd) - k - 5:len(fd) - k])[2:]) for x in v) / sum(x['last'] * x['shares'] / 1e8 for x in v) * 100
+    rows = []
+    for c in P['calc']:
+        v = [x for x in c['fm'] if x['last'] and all(d in x['flow'] and d in x['closeBy'] for d in fd[-8:])]      # 두 기간을 같은 기업끼리 견준다
+        if v and len(v) * 2 >= len(c['fm']):
+            a, b = ind(v, 0), ind(v, 3)
+            rows.append([c['id'], rnd(a, 3), rnd(a - b, 3)])
+    rows.sort(key=lambda x: -x[1])
+    both = {'in': 0, 'out': 0, 'plus': 0, 'total': 0}
+    turn = []
+    for s in uni:
+        f = s.get('flow') or {}
+        if s.get('halt') or s['cap'] < TURN_CAP or any(d not in f for d in days):
+            continue
+        fo, og = [sum(f[d][j] for d in days[-5:]) for j in (0, 1)]
+        both['total'] += 1
+        both['in'] += fo > 0 and og > 0
+        both['out'] += fo < 0 and og < 0
+        r = [sum(sum(f[d]) for d in days[t - 4:t + 1]) / s['shares'] * 100 for t in range(4, 10)]      # 다섯 거래일 전부터 지금까지
+        both['plus'] += r[-1] > 0
+        if r[-1] > 0 and min(r[:-1]) <= 0:
+            ago = next(k for k in range(1, 6) if r[-1 - k] <= 0)
+            turn.append([s['code'], rnd(r[-1], 3), rnd(r[-1] - r[-4], 3), ago])
+    turn.sort(key=lambda x: -x[1])
+    return {'ind': rows, 'counts': both, 'turn': turn}
+
+
+def board_view(ctx, P, secs, uni, warns, live):
+    """목록과 그 재료. 목록은 사고팔라는 신호가 아니다. 과거 시험 결과(BOARD_CHECK)를 함께 싣는다."""
+    cal, B, by, n = P['cal'], P['bars'], {s['code']: s for s in uni}, BOARD_BARS
+    hm = now_kst().hour * 100 + now_kst().minute
+    g = n - 1                                          # 아침 갭을 재는 날(달력의 마지막 날)
+    e = g - 1 if live and hm < 1430 else g             # 목록의 기준일. 장이 한참 남았을 때는 그날 거래량이 덜 쌓여 전 거래일 목록을 보여 준다
+    sector = {x['id']: x['name'] for x in secs}
+    days = cal[-n:]
+    block = {c for c, v in warns.items() if any(w['level'] == 'block' for w in v)}
+
+    def sized(i):      # 그날 종가로 시가총액을 다시 재서, 그날에는 대상이 아니던 작은 기업을 뺀다
+        return {c: b for c, b in B.items() if b[i] and b[i][3] * by[c]['shares'] / 1e8 >= UNI_MIN_CAP}
+    U = {i: sized(i) for i in range(n - REC_DAYS - 2, n)}
+    L = {i: board_lists(U[i], i) for i in {e, g - 1}}
+    close = {i: [c for c in U[i] if c not in block and close_pass(by[c], B[c], i, cal)] for i in L}
+    ask = sorted({c for v in close.values() for c in v})
+    fin = dict(zip(ask, ctx.pmap(lambda c: load_financials(ctx, by[c], sector.get(by[c]['indId'], '')), ask, 10)))
+    for i in close:
+        close[i] = [c for c in close[i] if (fin[c] or {}).get('ok')]
+
+    def gaps(b):
+        v = [bar_move(b, i, 0) for i in range(e - GAP_LOOK + 1, e + 1)]
+        v = [x for x in v if x is not None]
+        return [rnd(mean(v)), rnd(sum(x > 0 for x in v) / len(v) * 100, 0), len(v)] if len(v) >= 30 else [None, None, len(v)]
+
+    def fact(c):
+        s, b, at = by[c], B[c], len(cal) - n + e
+        f, w = s.get('flow') or {}, cal[at - 5:at]
+        o, h, l, x, v = b[e]
+        ok = all(d in f for d in w)
+        return [rnd(bar_move(b, e), 1), rnd(bar_value(b, e), 0), rnd(v / 1e4, 0 if v >= 1e5 else 1), rnd((x - l) / (h - l) * 100, 0) if h > l else None,
+                rnd(v / b[e - 1][4] * 100, 0) if b[e - 1] else None, rnd(bar_move(b, e - 1), 0), rnd(bar_value(b, e - 1), -1 if bar_value(b, e - 1) >= 100 else 0) if b[e - 1] else None,
+                rnd(sum(f[d][1] for d in w) / s['shares'] * 100, 3) if ok else None, inst_run(f, cal[:at]) if ok else None] + gaps(b)
+
+    def alive(v):      # 지금 거래가 멈춘 기업은 목록에서 뺀다
+        return [c for c in v if not by[c]['halt']]
+    now = {k: {c: v[c] for c in alive(v)} if k == 'dry' else alive(v) for k, v in L[e].items()}
+    close[e] = alive(close[e])
+
+    def size(v):
+        return sorted(v, key=lambda c: -bar_value(B[c], e))
+
+    def after(c, i):      # 상한가로 마감한 다음 날의 시가와 종가
+        return [c, rnd(bar_move(B[c], i + 1, 0), 1), rnd(bar_move(B[c], i + 1), 1) if i + 1 < g or not live else None] if i + 1 <= g else [c, None, None]
+    top = e - 1 if live and e == g else e              # 아직 끝나지 않은 날의 상한가는 지난 상한가가 아니다
+    past = [[dash(days[i]), [after(c, i) for c in board_lists(U[i], i)['limit']]] for i in range(top, top - LIMIT_DAYS, -1)]
+
+    # 아침 갭: 직전 거래일 목록이 다음 날 어떻게 열렸나
+    def morning(i, extra=None):
+        v = {c: bar_move(B[c], i + 1, 0) for c in B}
+        m = [x for x in v.values() if x is not None]
+        x = board_lists(U[i], i)
+        kinds = {'limit': x['limit'], 'vol': [c for c in x['vol'] if c not in x['limit']], 'hold': [c for c, k in x['dry'].items() if k == 'hold'],
+                 'close': extra if extra is not None else [c for c in U[i] if close_pass(by[c], B[c], i, cal)]}
+        return v, rnd(mean(m)) if len(m) >= len(B) / 2 else None, kinds
+    gap, mkt, kinds = morning(g - 1, close[g - 1])
+    rows = [[c, [k for k, v in kinds.items() if c in v], rnd(gap[c], 1), rnd(bar_move(B[c], g), 1)] for c in sorted({c for v in kinds.values() for c in v}) if gap[c] is not None or bar_move(B[c], g) is not None]
+    rows.sort(key=lambda x: (x[2] is None, -(x[2] or 0)))
+    rec = []
+    for i in range(g - 1, g - 1 - REC_DAYS, -1):
+        v, m, ks = morning(i)
+        row = [dash(days[i]), m]                       # 시세를 절반도 못 받은 날은 날짜만 두고 비운다
+        for k in ('limit', 'vol', 'hold', 'close'):
+            x = [v[c] for c in ks[k] if v[c] is not None and m is not None]
+            row.append([rnd(mean(x)) if x else None, len(x)])
+        rec.append(row)
+    codes = sorted(c for c in {c for v in now.values() for c in v} | set(close[e]) | {x[0] for x in rows} if B[c][e])
+    miss = sum(1 for s in uni if not s['halt'] and not (B[s['code']][e] and B[s['code']][e][0]))
+    if miss > len(uni) * 0.05:
+        ctx.warn('통합 투자: {}종목의 {} 일봉을 받지 못해 목록에서 빠졌을 수 있습니다'.format(miss, dash(days[e])))
+    return {'day': dash(days[e]), 'open': e == g and live, 'gapDay': dash(days[g]), 'gapFrom': dash(days[g - 1]), 'flowDay': dash(cal[len(cal) - n + e - 1]),
+            'cols': ['r', 'val', 'vol', 'pos', 'vx', 'r0', 'val0', 'i5', 'run', 'gap', 'gapUp', 'gapN'], 'facts': {c: fact(c) for c in codes},
+            'close': size(close[e]), 'limit': size(now['limit']), 'touch': size(now['touch']), 'vol': size(now['vol']),
+            'dry': [[c, now['dry'][c]] for c in sorted(now['dry'], key=lambda c: -bar_value(B[c], e - 1))], 'past': past,
+            'gap': {'market': mkt, 'rows': rows}, 'rec': rec, 'money': board_money(P, uni), 'check': BOARD_CHECK, 'rules': BOARD_RULES}
+
+
+# =====================================================================
 # 시장 상황, 업종 지도, 테마
 # =====================================================================
 PERIODS = (1, 5, 20, 60)
@@ -2673,6 +2927,9 @@ def run_stages(ctx, P, live, out_dir, early):
 
     def market_part():
         full = repair_universe(ctx, uni, P['cal'], live)
+        extra('통합 투자 시세 조회', board_load, ctx, P, full, live, screen='통합 투자')
+        if 'bars' in P:
+            P['board'] = extra('통합 투자 계산', board_view, ctx, P, secs, full, warns, live, screen='통합 투자')
         return market_view(ctx, P, secs, rows1, full, early['themes'].result(), warns, live, early['flows'].result(), early['fx'].result(), early['us'].result())
     with ThreadPoolExecutor(max_workers=1) as side:      # 시장·테마 계산은 3단계 조회와 서로 기다릴 일이 없다
         job = side.submit(extra, '시장 상황 계산', market_part) if uni else None
@@ -2710,7 +2967,7 @@ def run_stages(ctx, P, live, out_dir, early):
                    'turn': sum(1 for r in rows2 if r['status'] == 'turn'), 'deep': sum(1 for r in rows2 if r['status'] == 'deep'),
                    'gradeA': sum(1 for r in rows2 if r.get('grade') == 'A'), 'gradeB': sum(1 for r in rows2 if r.get('grade') == 'B'), 'consensusCovered': cov},
         'rsDates': [dash(d) for d in cal[-61:]], 'oscDates': [dash(d) for d in P['flowDays'][-SERIES_DAYS:]], 'histDates': [dash(d) for d in cal[-HIST_DAYS - 1:]],
-        'rotation': rotation, 'market': market, 'sectors': rows1, 'excludedSectors': exc1, 'stocks': rows2, 'excludedStocks': exc2, 'picks': picks, 'alternates': alts,
+        'rotation': rotation, 'board': P.get('board'), 'market': market, 'sectors': rows1, 'excludedSectors': exc1, 'stocks': rows2, 'excludedStocks': exc2, 'picks': picks, 'alternates': alts,
         'exports': sorted(items.values(), key=lambda v: (v['freq'] == '월간 통계', -(v['yoyPct'] if v['yoyPct'] is not None else -1e9))),
         'priceCheck': {'checked': x['checked'], 'mismatched': len(x['mismatch']), 'samples': x['mismatch'][:10]},
         'fetch': {'requests': req, 'failures': bad, 'byHost': ctx.stats, 'failedSamples': ctx.failed[:30]},
@@ -3555,6 +3812,132 @@ def self_test():
             self.assertEqual((m['videos'], m['months'], m['vol'], m['fall']['now']), (old['mood']['videos'], {'TIP': None, 'QQQ': None}, {'KOSPI': None, 'QQQ': None}, 0.0))
             self.assertEqual(m['breadth'][0], {'n': 10, 'now': 50.0, 'before': 50.0})
             self.assertIsNone(mood_view(C(), P, None)['videos'])
+
+        def test_board_bars(self):
+            j = {'chart': {'result': [{'timestamp': [1798416000, 1798502400, 1798588800], 'indicators': {'quote': [{'open': [10, 11, 12], 'high': [12, 12, 11], 'low': [9, 10, 12], 'close': [11, 12, 12.5], 'volume': [5, 0, 7]}]}}]}}
+            d = [ymd(datetime(1970, 1, 1) + timedelta(seconds=t, hours=9)) for t in j['chart']['result'][0]['timestamp']]
+            self.assertEqual(parse_ohlc(j, d[0]), {d[0]: (10.0, 12.0, 9.0, 11.0, 5.0), d[2]: (12.0, 12.5, 11.0, 12.5, 7.0)})      # 거래가 없던 날은 버리고, 고가·저가는 종가를 품게 한다
+            self.assertEqual((list(parse_ohlc(j, d[1])), parse_ohlc(None, 0), parse_ohlc({'chart': {'result': [{}]}}, 0)), ([d[2]], {}, {}))
+            cal = [1, 2, 3, 4]
+            s = {'uc': [100.0, 101.0, 102.0, 110.0], 'oh': {1: (1, 1, 1, 100.0, 9.0), 2: (1, 1, 1, 103.0, 9.0), 4: (104.0, 108.0, 103.0, 107.0, 2.0)}, 'halt': False, 'val': 0.00000011 * 50, 'quote': 110.0}
+            b = board_bars(s, cal, False)
+            self.assertEqual(b, [(1, 1, 1, 100.0, 9.0), None, None, None])                     # 쓰고 있는 종가와 1% 넘게 다르면 버린다
+            b = board_bars(s, cal, True)[-1]
+            self.assertEqual(b[:4], (104.0, 110.0, 103.0, 110.0))                              # 장중에는 현재가로 고쳐 쓴다
+            self.assertAlmostEqual(b[4], 5.0)
+            self.assertEqual(board_bars(dict(s, qvol=3.0), cal, True)[-1][4], 3.0)             # 실제 거래된 주식 수를 알면 어림값을 쓰지 않는다
+            s.update(oh={}, close=[1.0, None, None, 2.0], uc=[9.0] * 4)
+            self.assertEqual(board_bars(s, cal, True)[-1][:4], (None, 2.0, 2.0, 2.0))
+            self.assertEqual(board_bars(dict(s, halt=True), cal, True)[-1], None)
+
+        def test_board_lists(self):
+            def bars(*last, n=24, v=1e6):
+                return [(10000.0, 10000.0, 10000.0, 10000.0, v)] * (n - len(last)) + list(last)
+            B = {'up': bars((10000.0, 12900.0, 10000.0, 12900.0, 1e6)), 'touch': bars((10000.0, 13000.0, 10000.0, 12800.0, 1e6)), 'big': bars((10000.0, 10000.0, 9900.0, 9900.0, 1e7)),
+                 'split': bars((20000.0, 20000.0, 20000.0, 20000.0, 2e7)), 'gone': bars(None)}
+            x = board_lists(B, 23)
+            self.assertEqual((x['limit'], x['touch'], x['vol'], x['dry']), (['up'], ['touch'], ['big'], {}))      # 하루 30.5%를 넘게 뛴 값은 권리락 등으로 보고 뺀다
+            day = lambda c, v, o=None: (o or c, max(c, o or c), min(c, o or c), c, v)
+            kind = lambda *a: dry_kind(bars(*a), 23)
+            self.assertEqual(kind(day(10500.0, 2e6), day(10450.0, 6e5, 10550.0)), 'pre')           # 전날 2배로 늘었다가 30%로 줄고 음봉, 등락 -0.5%
+            self.assertEqual(kind(day(10500.0, 2e6), day(10450.0, 6e5, 10400.0)), 'rest')          # 양봉이면 전조가 아니다
+            self.assertEqual(kind(day(10500.0, 1.9e6), day(10450.0, 5e5, 10550.0)), 'rest')        # 전날 거래량이 2배에 못 미친다
+            self.assertEqual(kind(day(11000.0, 2e6), day(11200.0, 6e5)), 'hold')
+            self.assertEqual(kind(day(11000.0, 2e6), day(10800.0, 6e5)), 'fall')
+            self.assertEqual([kind(day(10000.0, 2e6), day(c, 5e5, 10200.0)) for c in (9900.0, 10100.0, 9890.0, 10110.0)], ['pre', 'pre', 'rest', 'rest'])      # 꼭 -1%와 +1%도 전조다
+            self.assertEqual([kind(day(11000.0, 2e6), day(c, 5e5)) for c in (10890.0, 10880.0)], ['hold', 'fall'])      # 꼭 -1%는 유지다
+            self.assertEqual(kind(day(11000.0, 2e6), day(11200.0, 6.1e5)), None)                   # 30%를 넘으면 급감이 아니다
+            self.assertEqual(dry_kind(bars(day(11000.0, 4e5), day(11200.0, 1e5)), 23), None)       # 전 거래일 거래대금 50억 미만
+            self.assertEqual(dry_kind(bars(None, day(11000.0, 2e6), day(11200.0, 6e5)), 23), None)
+            self.assertEqual(dry_kind([day(10000.0, 1e6), day(10500.0, 2e6), day(10450.0, 6e5, 10550.0)], 2), 'rest')      # 20일 이력이 없으면 전조를 따지지 않는다
+
+        def test_board_close(self):
+            cal = list(range(1, BOARD_BARS + 1))
+            b = [(10000.0, 10000.0, 10000.0, 10000.0, 1e6)] * BOARD_BARS
+            i = BOARD_BARS - 1
+
+            def go(inst, **k):
+                f = {cal[i - 5 + n]: (0.0, v) for n, v in enumerate(inst) if v is not None}
+                return close_pass({'flow': f}, k.get('b', b), i, cal)
+            self.assertTrue(go([-5, -5, 1, 6, 6, -999]))                        # 당일(-999) 수급은 보지 않는다
+            self.assertFalse(go([-5, -5, -5, 6, 6]))                            # 5일 합계가 플러스가 아니다
+            self.assertFalse(go([9, 9, 9, 0, 6]))                               # 이틀 연속이 아니다
+            self.assertFalse(go([9, None, 9, 6, 6]))                            # 빠진 날이 있으면 판단하지 않는다
+            self.assertFalse(go([9] * 5, b=b[:-1] + [(10000.0, 10000.0, 10000.0, 10000.0, 9e5)]))       # 거래대금 90억
+            self.assertFalse(go([9] * 5, b=b[:-1] + [(10000.0, 13000.0, 10000.0, 13000.0, 1e6)]))       # 상한가
+            self.assertEqual(inst_run({1: (0, 5), 2: (0, 5), 4: (0, 1), 5: (0, 2)}, [1, 2, 3, 4, 5]), 2)
+            self.assertEqual(inst_run({5: (9, -1)}, [5]), 0)
+
+        def test_board_money(self):
+            days = list(range(1, 13))
+            st = lambda c, f, cap=2000.0: {'code': c, 'cap': cap, 'shares': 100.0, 'last': 1e8, 'flow': dict(zip(days, [(x, 0.0) for x in f])), 'closeBy': {d: 1e8 for d in days}}
+            a = st('A', [0] * 4 + [-1, -1, -1, -1, -1, 2, 2, 9])
+            b = st('B', [1.0] * 12)
+            c = st('C', [0] * 4 + [-1, -1, -1, -1, -1, 2, 2, 9], 900.0)
+            d = st('D', [-1.0] * 12)
+            P = {'flowDays': days, 'calc': [{'id': 's', 'fm': [a]}, {'id': 't', 'fm': []}]}
+            m = board_money(P, [a, b, c, d])
+            self.assertEqual(m['turn'], [['A', 11.0, 16.0, 2]])      # 5일 합계가 사흘 전까지 마이너스였다가 어제 플러스가 되어 이틀째다
+            self.assertEqual(m['counts'], {'in': 0, 'out': 0, 'plus': 2, 'total': 3})
+            self.assertEqual(m['ind'], [['s', 11.0, 16.0]])
+            del a['flow'][6]                                         # 하루가 빠진 기업은 두 기간 모두에서 뺀다
+            P['calc'] = [{'id': 's', 'fm': [a, b]}, {'id': 'u', 'fm': [a, a, b]}]
+            self.assertEqual(board_money(P, [a, b, c, d])['ind'], [['s', 5.0, 0.0]])
+            self.assertEqual(board_money(P, [dict(b, halt=True)])['counts']['total'], 0)
+
+        def test_board_view(self):
+            n = BOARD_BARS
+            cal = [ymd(datetime(2026, 9, 1) + timedelta(days=i)) for i in range(n + 5)]
+
+            def st(c, last, f=1.0, cap=2000.0, sh=1e7):
+                px = [10000.0] * (n + 5 - len(last)) + [x[3] for x in last]
+                oh = {d: (10000.0, 10000.0, 10000.0, 10000.0, 2e6) for d in cal}
+                oh.update({d: x for d, x in zip(cal[-len(last):], last)})
+                return {'code': c, 'name': c, 'indId': '1', 'cap': cap, 'shares': sh, 'uc': px, 'oh': oh, 'halt': False, 'val': 100.0, 'quote': px[-1], 'last': px[-1], 'flow': {d: (f, f) for d in cal}, 'closeBy': dict(zip(cal, px))}
+            uni = [st('A', [(10000.0, 13000.0, 10000.0, 13000.0, 2e6), (14000.0, 14000.0, 12000.0, 12350.0, 2e6)]), st('B', [(10000.0, 10000.0, 10000.0, 10000.0, 2e6)]), st('C', [(10000.0, 10000.0, 10000.0, 10000.0, 2e6)], -1.0), st('D', [(10000.0, 10000.0, 10000.0, 10000.0, 2e6)])]
+
+            class C:
+                warn = staticmethod(lambda m: None)
+                pmap = staticmethod(lambda fn, items, *a: [fn(x) for x in items])
+            P = {'cal': cal, 'flowDays': cal, 'calc': [], 'todayFlowOk': True, 'bars': {s['code']: board_bars(s, cal, False) for s in uni}}
+            g = globals()
+            keep = g['load_financials'], g['now_kst']
+            g['load_financials'] = lambda ctx, s, sec: {'ok': s['code'] != 'D'}
+            try:
+                x = board_view(C(), P, [{'id': '1', 'name': '은행'}], uni, {'B': [{'level': 'info', 'label': '투자주의'}]}, False)
+                g['now_kst'] = lambda: datetime(2026, 11, 4, 9, 37)
+                y = board_view(C(), P, [{'id': '1', 'name': '은행'}], uni, {'B': [{'level': 'block', 'label': '투자경고'}]}, True)
+                g['now_kst'] = lambda: datetime(2026, 11, 4, 14, 47)
+                z = board_view(C(), P, [{'id': '1', 'name': '은행'}], uni, {}, True)
+                g['now_kst'] = keep[1]
+                E = st('E', [(10000.0, 13000.0, 10000.0, 13000.0, 2e6), (13000.0, 16900.0, 13000.0, 16900.0, 2e6)], sh=3.5e6)      # 그제 350억, 어제 455억, 오늘 592억
+                H = dict(st('H', [(10000.0, 10000.0, 10000.0, 10000.0, 2e6)]), halt=True)
+                G = st('G', [(10000.0, 13000.0, 10000.0, 13000.0, 2e6), (14000.0, 14000.0, 14000.0, 14000.0, 2e6)])
+                v = uni + [E, H, G]
+                Q = dict(P, bars={s['code']: board_bars(s, cal, False) for s in v})
+                Q['bars']['H'] = Q['bars']['B']
+                Q['bars']['G'] = Q['bars']['G'][:-1] + [(14000.0, 20000.0, 14000.0, 20000.0, 2e6)]      # 시가는 맞고 종가가 하루 제한폭을 넘는 오염된 값
+                w = board_view(C(), Q, [{'id': '1', 'name': '은행'}], v, {}, False)
+            finally:
+                g['load_financials'], g['now_kst'] = keep
+            self.assertEqual((x['day'], x['gapDay'], x['gapFrom'], x['flowDay'], x['open']), (dash(cal[-1]), dash(cal[-1]), dash(cal[-2]), dash(cal[-2]), False))
+            self.assertEqual((sorted(x['close']), x['limit']), (['A', 'B'], []))                       # C는 기관 순매도, D는 재무 미달
+            self.assertEqual(x['past'][0], [dash(cal[-1]), []])
+            self.assertEqual((z['past'][0], y['past'][0]), ([dash(cal[-2]), [['A', 7.7, None]]],) * 2)      # 장중에는 다음 날 종가를 비우고, 오늘 상한가를 지난 상한가에 넣지 않는다
+            self.assertEqual((w['limit'], [c[0] for c in w['past'][1][1]]), (['E'], ['A', 'G']))      # E는 어제 500억원에 못 미쳐 어제 목록에 없다
+            self.assertNotIn('H', w['close'])                                                         # 거래가 멈춘 기업
+            self.assertIn(['G', ['limit'], 7.7, None], w['gap']['rows'])                              # 종가가 이상해도 시가는 남는다
+            self.assertIn('G', w['facts'])
+            self.assertEqual(x['past'][1], [dash(cal[-2]), [['A', 7.7, -5.0]]])                        # 상한가 다음 날 시가와 종가
+            self.assertEqual(x['gap']['market'], rnd((14000 / 13000 - 1) * 100 / 4))
+            self.assertEqual(x['gap']['rows'][0], ['A', ['limit'], 7.7, -5.0])
+            self.assertEqual(x['rec'][0][:3], [dash(cal[-2]), x['gap']['market'], [7.69, 1]])
+            self.assertEqual(len(x['rec']), REC_DAYS)
+            f = dict(zip(x['cols'], x['facts']['B']))
+            self.assertEqual((f['r'], f['val'], f['vol'], f['vx'], f['gap'], f['gapUp'], f['gapN']), (0.0, 200, 200, 100, 0.0, 0, GAP_LOOK))
+            self.assertEqual(f['run'], n + 4)
+            self.assertEqual((y['day'], y['limit'], y['close']), (dash(cal[-2]), ['A'], []))           # 아침에는 전 거래일 목록. 투자경고는 뺀다
+            self.assertEqual((z['day'], z['open'], sorted(z['close'])), (dash(cal[-1]), True, ['A', 'B']))      # 마감 무렵에는 오늘 목록
 
         def test_rank_order(self):
             self.assertEqual(rank_order([0.5, None, 2.0, -1.0]), [2, 4, 1, 3])
